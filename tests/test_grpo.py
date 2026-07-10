@@ -84,14 +84,16 @@ class GRPOTrainerTest(unittest.TestCase):
             reward_funcs=lambda _prompt, completion, _example: sum(
                 map(int, completion)
             ),
-            train_dataset=["a"],
+            train_dataset=["abcdef"],
             args=GRPOConfig(
                 max_steps=1,
                 num_generations=2,
+                generation_batch_size=1,
                 num_iterations=2,
                 max_completion_length=2,
-                max_seq_length=8,
+                max_seq_length=4,
                 learning_rate=1e-3,
+                max_grad_norm=0.1,
             ),
         )
 
@@ -100,6 +102,7 @@ class GRPOTrainerTest(unittest.TestCase):
         self.assertEqual(len(history), 1)
         self.assertTrue(math.isfinite(history[0]["loss"]))
         self.assertTrue(math.isfinite(history[0]["reward"]))
+        self.assertTrue(math.isfinite(history[0]["grad_norm"]))
         self.assertGreater(float(mx.max(mx.abs(model.output.weight - before)).item()), 0)
 
 

@@ -24,6 +24,7 @@ class GRPOConfig:
     max_steps: int = 100
     batch_size: int = 1
     num_generations: int = 4
+    generation_batch_size: int | None = None
     num_iterations: int = 1
     max_completion_length: int = 128
     max_seq_length: int = 2048
@@ -32,6 +33,9 @@ class GRPOConfig:
     top_p: float = 1.0
     epsilon: float = 0.2
     beta: float = 0.0
+    max_grad_norm: float = 1.0
+    truncate_prompts: bool = True
+    seed: int = 0
     report_every: int = 1
 
     def __post_init__(self) -> None:
@@ -43,6 +47,7 @@ class GRPOConfig:
             "max_seq_length": self.max_seq_length,
             "learning_rate": self.learning_rate,
             "temperature": self.temperature,
+            "max_grad_norm": self.max_grad_norm,
             "report_every": self.report_every,
         }
         for name, value in positive.items():
@@ -50,6 +55,8 @@ class GRPOConfig:
                 raise ValueError(f"{name} must be greater than zero")
         if self.num_generations < 2:
             raise ValueError("num_generations must be at least 2")
+        if self.generation_batch_size is not None and self.generation_batch_size < 1:
+            raise ValueError("generation_batch_size must be greater than zero")
         if not 0 < self.top_p <= 1:
             raise ValueError("top_p must be in (0, 1]")
         if not 0 <= self.epsilon < 1:
@@ -58,6 +65,8 @@ class GRPOConfig:
             raise ValueError("beta must be non-negative")
         if self.max_completion_length >= self.max_seq_length:
             raise ValueError("max_completion_length must be smaller than max_seq_length")
+        if not isinstance(self.seed, int):
+            raise TypeError("seed must be an integer")
 
 
 @dataclass
@@ -100,13 +109,18 @@ class GRPOTrainer:
 
         if not self.reward_funcs:
             raise ValueError("reward_funcs must contain at least one function")
-        if not self.train_dataset:
+        if len(self.train_dataset) == 0:
             raise ValueError("train_dataset must not be empty")
         if self.args.beta and self.ref_model is None:
             raise ValueError("ref_model is required when beta is greater than zero")
         if self.ref_model is self.model:
             raise ValueError("ref_model must be a separate frozen model")
+        if not tree_flatten(self.model.trainable_parameters()):
+            raise ValueError(
+                "model has no trainable parameters; enable LoRA or unfreeze layers"
+            )
 
+        mx.random.seed(self.args.seed)
         self._loss_and_grad = nn.value_and_grad(self.model, self._loss)
         self._state = [self.model.state, self.optimizer.state, mx.random.state]
 
@@ -121,8 +135,11 @@ class GRPOTrainer:
                 advantages,
                 mask,
             )
+            gradients, grad_norm = optim.clip_grad_norm(
+                gradients, self.args.max_grad_norm
+            )
             self.optimizer.update(self.model, gradients)
-            return metrics
+            return (*metrics, grad_norm)
 
         self._step = step
 
@@ -141,6 +158,8 @@ class GRPOTrainer:
     def _eos_token_ids(self) -> list[int]:
         ids = getattr(self.tokenizer, "eos_token_ids", None)
         if ids is not None:
+            if isinstance(ids, int):
+                return [ids]
             return list(ids)
         token_id = getattr(self.tokenizer, "eos_token_id", None)
         return [] if token_id is None else [token_id]
@@ -149,13 +168,16 @@ class GRPOTrainer:
         self, prompt_tokens: list[list[int]]
     ) -> tuple[list[list[int]], list[list[mx.array]]]:
         sampler = make_sampler(temp=self.args.temperature, top_p=self.args.top_p)
+        generation_batch_size = min(
+            self.args.generation_batch_size or len(prompt_tokens), len(prompt_tokens)
+        )
         generator = BatchGenerator(
             self.model,
             sampler=sampler,
             stop_tokens=[[token] for token in self._eos_token_ids()],
             max_tokens=self.args.max_completion_length,
-            completion_batch_size=len(prompt_tokens),
-            prefill_batch_size=min(8, len(prompt_tokens)),
+            completion_batch_size=generation_batch_size,
+            prefill_batch_size=min(8, generation_batch_size),
         )
         completions = [[] for _ in prompt_tokens]
         old_logprobs = [[] for _ in prompt_tokens]
@@ -247,24 +269,32 @@ class GRPOTrainer:
             self.tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
         )
 
+    def _fit_prompt(self, tokens: list[int]) -> list[int]:
+        max_length = self.args.max_seq_length - self.args.max_completion_length
+        if len(tokens) <= max_length:
+            return tokens
+        if not self.args.truncate_prompts:
+            raise ValueError(
+                "a prompt exceeds max_seq_length - max_completion_length"
+            )
+        bos_token_id = getattr(self.tokenizer, "bos_token_id", None)
+        if max_length > 1 and bos_token_id is not None and tokens[0] == bos_token_id:
+            return [tokens[0], *tokens[-(max_length - 1) :]]
+        return tokens[-max_length:]
+
     def _prepare_rollout(self, examples: Sequence[Example]) -> _RolloutBatch:
         prompts: list[str] = []
         encoded_prompts: list[list[int]] = []
         repeated_examples: list[Example] = []
         for example in examples:
             prompt = self._prompt(example)
-            tokens = self._encode_prompt(prompt)
+            tokens = self._fit_prompt(self._encode_prompt(prompt))
             prompts.extend([prompt] * self.args.num_generations)
             encoded_prompts.extend([tokens] * self.args.num_generations)
             repeated_examples.extend([example] * self.args.num_generations)
 
-        max_prompt_length = self.args.max_seq_length - self.args.max_completion_length
         if any(not prompt for prompt in encoded_prompts):
             raise ValueError("tokenized prompts must not be empty")
-        if any(len(prompt) > max_prompt_length for prompt in encoded_prompts):
-            raise ValueError(
-                "a prompt exceeds max_seq_length - max_completion_length"
-            )
 
         self.model.eval()
         completions, completion_logprobs = self._generate(encoded_prompts)
@@ -382,9 +412,9 @@ class GRPOTrainer:
             ]
             batch = self._prepare_rollout(examples)
 
-            losses, kls, clip_fractions = [], [], []
+            losses, kls, clip_fractions, grad_norms = [], [], [], []
             for _ in range(self.args.num_iterations):
-                loss, kl, clip_fraction = self._step(
+                loss, kl, clip_fraction, grad_norm = self._step(
                     batch.tokens,
                     batch.positions,
                     batch.old_logprobs,
@@ -392,10 +422,11 @@ class GRPOTrainer:
                     batch.advantages,
                     batch.mask,
                 )
-                mx.eval(self._state, loss, kl, clip_fraction)
+                mx.eval(self._state, loss, kl, clip_fraction, grad_norm)
                 losses.append(float(loss.item()))
                 kls.append(float(kl.item()))
                 clip_fractions.append(float(clip_fraction.item()))
+                grad_norms.append(float(grad_norm.item()))
 
             metrics = {
                 "step": step,
@@ -403,13 +434,15 @@ class GRPOTrainer:
                 "reward": statistics.fmean(batch.rewards),
                 "kl": statistics.fmean(kls),
                 "clip_fraction": statistics.fmean(clip_fractions),
+                "grad_norm": statistics.fmean(grad_norms),
             }
             history.append(metrics)
             if step % self.args.report_every == 0 or step == self.args.max_steps:
                 print(
                     f"Step {step}: loss {metrics['loss']:.4f}, "
                     f"reward {metrics['reward']:.4f}, kl {metrics['kl']:.4f}, "
-                    f"clipped {metrics['clip_fraction']:.2%}",
+                    f"clipped {metrics['clip_fraction']:.2%}, "
+                    f"grad norm {metrics['grad_norm']:.3f}",
                     flush=True,
                 )
         return history

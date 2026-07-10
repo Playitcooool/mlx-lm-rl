@@ -45,4 +45,6 @@ Prompts must already contain any chat template required by the model. Set
 The trainer reuses each prompt's KV cache across its generation group, projects
 vocabulary logits only for completion positions, and compiles the MLX update step.
 For best Metal utilization, raise `batch_size * num_generations` until memory is
-nearly full.
+nearly full. On smaller-memory machines, set `generation_batch_size` to cap the
+number of concurrent completions. Long prompts are left-truncated by default;
+set `truncate_prompts=False` to fail instead.
