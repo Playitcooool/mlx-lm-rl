@@ -1,7 +1,21 @@
 # mlx-lm-rl
 
-Minimal reinforcement learning for [`mlx-lm`](https://github.com/ml-explore/mlx-lm),
-starting with Group Relative Policy Optimization (GRPO).
+Reinforcement learning for [`mlx-lm`](https://github.com/ml-explore/mlx-lm),
+starting with a memory-efficient Group Relative Policy Optimization trainer.
+
+## Requirements
+
+- Apple Silicon with macOS
+- Python 3.10+
+- `mlx-lm` 0.31.x
+
+```sh
+uv add mlx-lm-rl
+```
+
+For local development, run `uv sync --dev`.
+
+## Quick start
 
 ```python
 from mlx_lm_rl import GRPOConfig, GRPOTrainer
@@ -22,28 +36,54 @@ trainer = GRPOTrainer.from_pretrained(
     "mlx-community/Qwen3-0.6B-4bit",
     reward_funcs=exact_answer_reward,
     train_dataset=dataset,
-    args=GRPOConfig(max_steps=10, num_generations=4),
+    args=GRPOConfig(max_steps=100, num_generations=4),
 )
 trainer.train()
-trainer.save_adapter()
-trainer.save_checkpoint("checkpoint")
+trainer.save_adapter("adapters")
 ```
 
-Prompts may be strings or chat-message lists; chat messages are templated with the
-model tokenizer. Set `beta > 0` to enable the GRPO KL penalty. LoRA training uses
-the same base model as its memory-efficient reference policy.
+`from_pretrained` loads the model, freezes it, and applies LoRA. Pass a
+`LoRAConfig` to change the number of adapted layers, rank, scale, or dropout.
+The lower-level constructor remains available for already-loaded or full-tuning
+models.
 
-The trainer reuses each prompt's KV cache across its generation group, projects
-vocabulary logits only for completion positions, and compiles the MLX update step.
-For best Metal utilization, raise `batch_size * num_generations` until memory is
-nearly full. On smaller-memory machines, set `generation_batch_size` to cap the
-number of concurrent completions and `micro_batch_size` to cap update memory.
-Long prompts are left-truncated by default; set `truncate_prompts=False` to fail
-instead. Set `checkpoint_every` to periodically save under `output_dir`.
+Prompts may be strings or chat-message lists. Chat messages are rendered with
+the model tokenizer. Each reward function receives
+`(rendered_prompt, completion, dataset_example)`; multiple reward outputs are
+summed before group normalization.
 
-Resume with the same one-call interface:
+## Memory and speed
+
+The trainer:
+
+- reuses each prompt's KV cache across its completion group;
+- projects vocabulary logits only at completion positions;
+- compiles full-batch MLX optimizer steps;
+- disables LoRA temporarily for a reference policy without loading a second
+  model when `beta > 0`;
+- supports exact gradient accumulation across completion microbatches.
+
+Increase `batch_size * num_generations` until Metal is well utilized. If memory
+is limited, use both controls:
 
 ```python
+GRPOConfig(
+    num_generations=8,
+    generation_batch_size=4,  # rollout concurrency
+    micro_batch_size=2,       # update concurrency
+)
+```
+
+Long prompts are left-truncated while preserving a BOS token when possible.
+Set `truncate_prompts=False` to reject them instead.
+
+## Checkpoints
+
+Save the model, optimizer, configuration, and step together:
+
+```python
+trainer.save_checkpoint("checkpoint")
+
 trainer = GRPOTrainer.from_pretrained(
     "mlx-community/Qwen3-0.6B-4bit",
     reward_funcs=exact_answer_reward,
@@ -52,3 +92,15 @@ trainer = GRPOTrainer.from_pretrained(
 )
 trainer.train()
 ```
+
+For unattended runs, set `checkpoint_every` and `output_dir`. Adapter directories
+contain the standard `adapter_config.json` and `adapters.safetensors` files and
+can be loaded by `mlx_lm`.
+
+## Current scope
+
+Version 0.1 provides GRPO with callable scalar rewards, LoRA or manually prepared
+models, optional reference-policy KL, deterministic shuffling, gradient clipping,
+checkpoint/resume, and bounded rollout/update memory. Distributed training,
+reward-model batching, and multimodal or tool-calling rollouts are not yet
+implemented.

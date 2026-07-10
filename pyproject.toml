@@ -3,14 +3,35 @@ name = "mlx-lm-rl"
 version = "0.1.0"
 description = "Reinforcement learning trainers for MLX language models"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Playitcool_", email = "129354153+Playitcooool@users.noreply.github.com" }
 ]
 requires-python = ">=3.10"
+keywords = ["mlx", "machine-learning", "reinforcement-learning", "grpo", "llm"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Typing :: Typed",
+]
 dependencies = [
     "mlx-lm>=0.31.3,<0.32",
     "transformers>=5.0,<5.1",
 ]
+
+[dependency-groups]
+dev = ["ruff>=0.12,<1"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 88
 
 [build-system]
 requires = ["uv_build>=0.11.21,<0.12.0"]
