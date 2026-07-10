@@ -1,0 +1,17 @@
+[project]
+name = "mlx-lm-rl"
+version = "0.1.0"
+description = "Reinforcement learning trainers for MLX language models"
+readme = "README.md"
+authors = [
+    { name = "Playitcool_", email = "129354153+Playitcooool@users.noreply.github.com" }
+]
+requires-python = ">=3.10"
+dependencies = [
+    "mlx-lm>=0.31.3,<0.32",
+    "transformers>=5.0,<5.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.21,<0.12.0"]
+build-backend = "uv_build"

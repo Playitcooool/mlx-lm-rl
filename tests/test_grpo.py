@@ -1,0 +1,107 @@
+import math
+import unittest
+
+import mlx.core as mx
+import mlx.nn as nn
+from mlx_lm.models.qwen3 import Model, ModelArgs
+
+from mlx_lm_rl import GRPOConfig, GRPOTrainer
+
+
+class _Tokenizer:
+    eos_token_ids = [7]
+    eos_token_id = 7
+    pad_token_id = 0
+
+    def encode(self, text, add_special_tokens=True):
+        return [1 + ord(character) % 6 for character in text]
+
+    def decode(self, tokens, skip_special_tokens=True):
+        return "".join(str(token) for token in tokens if token != self.eos_token_id)
+
+
+class _TinyLM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embedding = nn.Embedding(8, 4)
+        self.output = nn.Linear(4, 8)
+
+    def __call__(self, tokens, cache=None):
+        return self.output(self.embedding(tokens))
+
+    def make_cache(self):
+        return []
+
+
+class GRPOTrainerTest(unittest.TestCase):
+    def test_completion_only_projection_matches_full_model(self):
+        model = Model(
+            ModelArgs(
+                model_type="qwen3",
+                hidden_size=16,
+                num_hidden_layers=1,
+                intermediate_size=32,
+                num_attention_heads=2,
+                rms_norm_eps=1e-6,
+                vocab_size=8,
+                num_key_value_heads=1,
+                max_position_embeddings=16,
+                rope_theta=10_000.0,
+                head_dim=8,
+                tie_word_embeddings=True,
+            )
+        )
+        trainer = GRPOTrainer(
+            model,
+            _Tokenizer(),
+            lambda *_args: 0.0,
+            ["a"],
+            GRPOConfig(max_steps=1, num_generations=2),
+        )
+        tokens = mx.array([[1, 2, 3, 4], [2, 3, 4, 5]])
+        positions = mx.array([[1, 2], [1, 2]])
+
+        actual = trainer._selected_logprobs(model, tokens, positions)
+        logits = model(tokens[:, :-1])
+        batch = mx.arange(2)[:, None]
+        logits = logits[batch, positions]
+        expected = mx.take_along_axis(
+            logits - mx.logsumexp(logits, axis=-1, keepdims=True),
+            tokens[:, 1:][batch, positions][..., None],
+            axis=-1,
+        ).squeeze(-1)
+
+        self.assertTrue(bool(mx.allclose(actual, expected).item()))
+
+    def test_one_training_step(self):
+        mx.random.seed(0)
+        model = _TinyLM()
+        before = mx.array(model.output.weight)
+        mx.eval(before)
+        trainer = GRPOTrainer(
+            model=model,
+            tokenizer=_Tokenizer(),
+            reward_funcs=lambda _prompt, completion, _example: sum(
+                map(int, completion)
+            ),
+            train_dataset=["a"],
+            args=GRPOConfig(
+                max_steps=1,
+                num_generations=2,
+                num_iterations=2,
+                max_completion_length=2,
+                max_seq_length=8,
+                learning_rate=1e-3,
+            ),
+        )
+
+        history = trainer.train()
+
+        self.assertEqual(len(history), 1)
+        self.assertTrue(math.isfinite(history[0]["loss"]))
+        self.assertTrue(math.isfinite(history[0]["reward"]))
+        self.assertGreater(float(mx.max(mx.abs(model.output.weight - before)).item()), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

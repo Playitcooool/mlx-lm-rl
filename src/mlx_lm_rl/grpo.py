@@ -1,0 +1,421 @@
+from __future__ import annotations
+
+import math
+import statistics
+from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+import mlx.core as mx
+import mlx.nn as nn
+import mlx.optimizers as optim
+from mlx.utils import tree_flatten
+from mlx_lm.generate import BatchGenerator
+from mlx_lm.models.cache import make_prompt_cache
+from mlx_lm.sample_utils import make_sampler
+
+RewardFunction = Callable[[str, str, Any], float]
+Example = str | Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class GRPOConfig:
+    max_steps: int = 100
+    batch_size: int = 1
+    num_generations: int = 4
+    num_iterations: int = 1
+    max_completion_length: int = 128
+    max_seq_length: int = 2048
+    learning_rate: float = 1e-6
+    temperature: float = 1.0
+    top_p: float = 1.0
+    epsilon: float = 0.2
+    beta: float = 0.0
+    report_every: int = 1
+
+    def __post_init__(self) -> None:
+        positive = {
+            "max_steps": self.max_steps,
+            "batch_size": self.batch_size,
+            "num_iterations": self.num_iterations,
+            "max_completion_length": self.max_completion_length,
+            "max_seq_length": self.max_seq_length,
+            "learning_rate": self.learning_rate,
+            "temperature": self.temperature,
+            "report_every": self.report_every,
+        }
+        for name, value in positive.items():
+            if value <= 0:
+                raise ValueError(f"{name} must be greater than zero")
+        if self.num_generations < 2:
+            raise ValueError("num_generations must be at least 2")
+        if not 0 < self.top_p <= 1:
+            raise ValueError("top_p must be in (0, 1]")
+        if not 0 <= self.epsilon < 1:
+            raise ValueError("epsilon must be in [0, 1)")
+        if self.beta < 0:
+            raise ValueError("beta must be non-negative")
+        if self.max_completion_length >= self.max_seq_length:
+            raise ValueError("max_completion_length must be smaller than max_seq_length")
+
+
+@dataclass
+class _RolloutBatch:
+    tokens: mx.array
+    positions: mx.array
+    old_logprobs: mx.array
+    ref_logprobs: mx.array
+    advantages: mx.array
+    mask: mx.array
+    rewards: list[float]
+
+
+class GRPOTrainer:
+    """Minimal Group Relative Policy Optimization trainer for MLX language models.
+
+    Prompts must already contain any desired chat template. Reward functions receive
+    ``(prompt, completion, dataset_example)`` and their scalar outputs are summed.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        tokenizer: Any,
+        reward_funcs: RewardFunction | Sequence[RewardFunction],
+        train_dataset: Sequence[Example],
+        args: GRPOConfig | None = None,
+        optimizer: optim.Optimizer | None = None,
+        ref_model: nn.Module | None = None,
+    ) -> None:
+        self.model = model
+        self.tokenizer = tokenizer
+        self.reward_funcs = (
+            [reward_funcs] if callable(reward_funcs) else list(reward_funcs)
+        )
+        self.train_dataset = train_dataset
+        self.args = args or GRPOConfig()
+        self.optimizer = optimizer or optim.Adam(self.args.learning_rate)
+        self.ref_model = ref_model
+
+        if not self.reward_funcs:
+            raise ValueError("reward_funcs must contain at least one function")
+        if not self.train_dataset:
+            raise ValueError("train_dataset must not be empty")
+        if self.args.beta and self.ref_model is None:
+            raise ValueError("ref_model is required when beta is greater than zero")
+        if self.ref_model is self.model:
+            raise ValueError("ref_model must be a separate frozen model")
+
+        self._loss_and_grad = nn.value_and_grad(self.model, self._loss)
+        self._state = [self.model.state, self.optimizer.state, mx.random.state]
+
+        @partial(mx.compile, inputs=self._state, outputs=self._state)
+        def step(tokens, positions, old_logprobs, ref_logprobs, advantages, mask):
+            metrics, gradients = self._loss_and_grad(
+                self.model,
+                tokens,
+                positions,
+                old_logprobs,
+                ref_logprobs,
+                advantages,
+                mask,
+            )
+            self.optimizer.update(self.model, gradients)
+            return metrics
+
+        self._step = step
+
+    @staticmethod
+    def _prompt(example: Example) -> str:
+        if isinstance(example, str):
+            return example
+        try:
+            prompt = example["prompt"]
+        except KeyError as error:
+            raise ValueError("dataset mappings must contain a 'prompt' field") from error
+        if not isinstance(prompt, str):
+            raise TypeError("dataset prompts must be strings")
+        return prompt
+
+    def _eos_token_ids(self) -> list[int]:
+        ids = getattr(self.tokenizer, "eos_token_ids", None)
+        if ids is not None:
+            return list(ids)
+        token_id = getattr(self.tokenizer, "eos_token_id", None)
+        return [] if token_id is None else [token_id]
+
+    def _generate(
+        self, prompt_tokens: list[list[int]]
+    ) -> tuple[list[list[int]], list[list[mx.array]]]:
+        sampler = make_sampler(temp=self.args.temperature, top_p=self.args.top_p)
+        generator = BatchGenerator(
+            self.model,
+            sampler=sampler,
+            stop_tokens=[[token] for token in self._eos_token_ids()],
+            max_tokens=self.args.max_completion_length,
+            completion_batch_size=len(prompt_tokens),
+            prefill_batch_size=min(8, len(prompt_tokens)),
+        )
+        completions = [[] for _ in prompt_tokens]
+        old_logprobs = [[] for _ in prompt_tokens]
+        try:
+            prefills = {}
+            generation_prompts, caches, all_tokens = [], [], []
+            for prompt in prompt_tokens:
+                prefix = prompt[:-1]
+                key = tuple(prompt)
+                if key not in prefills:
+                    cache = make_prompt_cache(self.model)
+                    if prefix:
+                        inputs = mx.array(prefix, dtype=mx.int32)[None]
+                        backbone = self._backbone(self.model)
+                        forward = backbone if backbone is not None else self.model
+                        forward(inputs, cache=cache)
+                        mx.eval([item.state for item in cache])
+                    prefills[key] = cache
+                generation_prompts.append(prompt[-1:])
+                caches.append(prefills[key])
+                all_tokens.append(list(prefix))
+
+            uids = generator.insert(
+                generation_prompts, caches=caches, all_tokens=all_tokens
+            )
+            positions = {uid: index for index, uid in enumerate(uids)}
+            unfinished = set(uids)
+            while unfinished:
+                responses = generator.next_generated()
+                if not responses:
+                    raise RuntimeError("generation ended before every completion finished")
+                response_logprobs = mx.stack(
+                    [response.logprobs for response in responses]
+                )
+                if self.args.temperature != 1:
+                    response_logprobs /= self.args.temperature
+                    response_logprobs -= mx.logsumexp(
+                        response_logprobs, axis=-1, keepdims=True
+                    )
+                selected = mx.take_along_axis(
+                    response_logprobs,
+                    mx.array([response.token for response in responses])[:, None],
+                    axis=-1,
+                ).squeeze(-1)
+                mx.async_eval(selected)
+                for response, logprob in zip(responses, selected):
+                    index = positions[response.uid]
+                    completions[index].append(response.token)
+                    old_logprobs[index].append(logprob)
+                    if response.finish_reason is not None:
+                        unfinished.remove(response.uid)
+        finally:
+            generator.close()
+        return completions, old_logprobs
+
+    @staticmethod
+    def _backbone(model: nn.Module):
+        backbone = getattr(model, "model", None)
+        args = getattr(model, "args", None)
+        if backbone is None or not hasattr(args, "tie_word_embeddings"):
+            return None
+        if args.tie_word_embeddings:
+            return backbone if hasattr(backbone.embed_tokens, "as_linear") else None
+        return backbone if hasattr(model, "lm_head") else None
+
+    def _selected_logprobs(
+        self, model: nn.Module, tokens: mx.array, positions: mx.array
+    ) -> mx.array:
+        inputs = tokens[:, :-1]
+        batch_indices = mx.arange(tokens.shape[0])[:, None]
+        backbone = self._backbone(model)
+        if backbone is None:
+            logits = model(inputs)[batch_indices, positions]
+        else:
+            hidden = backbone(inputs)[batch_indices, positions]
+            if model.args.tie_word_embeddings:
+                logits = backbone.embed_tokens.as_linear(hidden)
+            else:
+                logits = model.lm_head(hidden)
+        logits /= self.args.temperature
+        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        targets = tokens[:, 1:][batch_indices, positions]
+        return mx.take_along_axis(logprobs, targets[..., None], axis=-1).squeeze(-1)
+
+    def _encode_prompt(self, prompt: str) -> list[int]:
+        bos_token = getattr(self.tokenizer, "bos_token", None)
+        add_special_tokens = bos_token is None or not prompt.startswith(bos_token)
+        return list(
+            self.tokenizer.encode(prompt, add_special_tokens=add_special_tokens)
+        )
+
+    def _prepare_rollout(self, examples: Sequence[Example]) -> _RolloutBatch:
+        prompts: list[str] = []
+        encoded_prompts: list[list[int]] = []
+        repeated_examples: list[Example] = []
+        for example in examples:
+            prompt = self._prompt(example)
+            tokens = self._encode_prompt(prompt)
+            prompts.extend([prompt] * self.args.num_generations)
+            encoded_prompts.extend([tokens] * self.args.num_generations)
+            repeated_examples.extend([example] * self.args.num_generations)
+
+        max_prompt_length = self.args.max_seq_length - self.args.max_completion_length
+        if any(not prompt for prompt in encoded_prompts):
+            raise ValueError("tokenized prompts must not be empty")
+        if any(len(prompt) > max_prompt_length for prompt in encoded_prompts):
+            raise ValueError(
+                "a prompt exceeds max_seq_length - max_completion_length"
+            )
+
+        self.model.eval()
+        completions, completion_logprobs = self._generate(encoded_prompts)
+        completion_texts = [
+            self.tokenizer.decode(tokens, skip_special_tokens=True)
+            for tokens in completions
+        ]
+        rewards = []
+        for prompt, completion, example in zip(
+            prompts, completion_texts, repeated_examples
+        ):
+            reward = sum(
+                float(fn(prompt, completion, example)) for fn in self.reward_funcs
+            )
+            if not math.isfinite(reward):
+                raise ValueError("reward functions must return finite numbers")
+            rewards.append(reward)
+
+        advantages = []
+        group_size = self.args.num_generations
+        for start in range(0, len(rewards), group_size):
+            group = rewards[start : start + group_size]
+            mean = statistics.fmean(group)
+            std = math.sqrt(statistics.fmean((reward - mean) ** 2 for reward in group))
+            advantages.extend((reward - mean) / (std + 1e-4) for reward in group)
+
+        sequences = [
+            prompt + completion
+            for prompt, completion in zip(encoded_prompts, completions)
+        ]
+        max_length = max(map(len, sequences))
+        pad_token_id = getattr(self.tokenizer, "pad_token_id", None) or 0
+        token_rows = [
+            sequence + [pad_token_id] * (max_length - len(sequence))
+            for sequence in sequences
+        ]
+        max_completion_length = max(map(len, completions))
+        mask_rows, position_rows, old_logprob_rows = [], [], []
+        for prompt, completion, old_logprobs in zip(
+            encoded_prompts, completions, completion_logprobs
+        ):
+            start = len(prompt) - 1
+            padding = max_completion_length - len(completion)
+            mask_rows.append([1.0] * len(completion) + [0.0] * padding)
+            position_rows.append(
+                list(range(start, start + len(completion))) + [0] * padding
+            )
+            values = mx.stack(old_logprobs)
+            old_logprob_rows.append(
+                mx.pad(values, [(0, padding)]) if padding else values
+            )
+
+        tokens = mx.array(token_rows, dtype=mx.int32)
+        positions = mx.array(position_rows, dtype=mx.int32)
+        mask = mx.array(mask_rows)
+        old_logprobs = mx.stack(old_logprob_rows)
+        ref_logprobs = mx.zeros_like(old_logprobs)
+        if self.args.beta:
+            self.ref_model.eval()
+            ref_logprobs = mx.stop_gradient(
+                self._selected_logprobs(self.ref_model, tokens, positions)
+            )
+            mx.eval(ref_logprobs)
+
+        return _RolloutBatch(
+            tokens=tokens,
+            positions=positions,
+            old_logprobs=old_logprobs,
+            ref_logprobs=ref_logprobs,
+            advantages=mx.array(advantages)[:, None],
+            mask=mask,
+            rewards=rewards,
+        )
+
+    def _loss(
+        self,
+        model: nn.Module,
+        tokens: mx.array,
+        positions: mx.array,
+        old_logprobs: mx.array,
+        ref_logprobs: mx.array,
+        advantages: mx.array,
+        mask: mx.array,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        logprobs = self._selected_logprobs(model, tokens, positions)
+        ratio = mx.exp(logprobs - old_logprobs)
+        clipped_ratio = mx.clip(
+            ratio, 1 - self.args.epsilon, 1 + self.args.epsilon
+        )
+        surrogate = mx.minimum(ratio * advantages, clipped_ratio * advantages)
+        token_loss = -surrogate
+
+        kl = mx.zeros_like(token_loss)
+        if self.args.beta:
+            log_ratio = ref_logprobs - logprobs
+            kl = mx.exp(log_ratio) - log_ratio - 1
+            token_loss += self.args.beta * kl
+
+        token_counts = mask.sum(axis=-1)
+        loss = ((token_loss * mask).sum(axis=-1) / token_counts).mean()
+        mean_kl = ((kl * mask).sum(axis=-1) / token_counts).mean()
+        clipped = mx.logical_or(
+            ratio < 1 - self.args.epsilon, ratio > 1 + self.args.epsilon
+        )
+        clip_fraction = ((clipped * mask).sum(axis=-1) / token_counts).mean()
+        return loss, mean_kl, clip_fraction
+
+    def train(self) -> list[dict[str, float | int]]:
+        history = []
+        for step in range(1, self.args.max_steps + 1):
+            start = (step - 1) * self.args.batch_size
+            examples = [
+                self.train_dataset[(start + offset) % len(self.train_dataset)]
+                for offset in range(self.args.batch_size)
+            ]
+            batch = self._prepare_rollout(examples)
+
+            losses, kls, clip_fractions = [], [], []
+            for _ in range(self.args.num_iterations):
+                loss, kl, clip_fraction = self._step(
+                    batch.tokens,
+                    batch.positions,
+                    batch.old_logprobs,
+                    batch.ref_logprobs,
+                    batch.advantages,
+                    batch.mask,
+                )
+                mx.eval(self._state, loss, kl, clip_fraction)
+                losses.append(float(loss.item()))
+                kls.append(float(kl.item()))
+                clip_fractions.append(float(clip_fraction.item()))
+
+            metrics = {
+                "step": step,
+                "loss": statistics.fmean(losses),
+                "reward": statistics.fmean(batch.rewards),
+                "kl": statistics.fmean(kls),
+                "clip_fraction": statistics.fmean(clip_fractions),
+            }
+            history.append(metrics)
+            if step % self.args.report_every == 0 or step == self.args.max_steps:
+                print(
+                    f"Step {step}: loss {metrics['loss']:.4f}, "
+                    f"reward {metrics['reward']:.4f}, kl {metrics['kl']:.4f}, "
+                    f"clipped {metrics['clip_fraction']:.2%}",
+                    flush=True,
+                )
+        return history
+
+    def save_adapter(self, path: str | Path = "adapters.safetensors") -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        weights = dict(tree_flatten(self.model.trainable_parameters()))
+        mx.save_safetensors(str(path), weights)
