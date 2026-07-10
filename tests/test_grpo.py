@@ -1,11 +1,15 @@
 import math
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.models.qwen3 import Model, ModelArgs
+from mlx_lm.tuner.utils import load_adapters
 
-from mlx_lm_rl import GRPOConfig, GRPOTrainer
+from mlx_lm_rl import GRPOConfig, GRPOTrainer, LoRAConfig
 
 
 class _Tokenizer:
@@ -18,6 +22,9 @@ class _Tokenizer:
 
     def decode(self, tokens, skip_special_tokens=True):
         return "".join(str(token) for token in tokens if token != self.eos_token_id)
+
+    def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False):
+        return messages[0]["content"]
 
 
 class _TinyLM(nn.Module):
@@ -33,24 +40,28 @@ class _TinyLM(nn.Module):
         return []
 
 
+def _tiny_qwen():
+    return Model(
+        ModelArgs(
+            model_type="qwen3",
+            hidden_size=16,
+            num_hidden_layers=1,
+            intermediate_size=32,
+            num_attention_heads=2,
+            rms_norm_eps=1e-6,
+            vocab_size=8,
+            num_key_value_heads=1,
+            max_position_embeddings=16,
+            rope_theta=10_000.0,
+            head_dim=8,
+            tie_word_embeddings=True,
+        )
+    )
+
+
 class GRPOTrainerTest(unittest.TestCase):
     def test_completion_only_projection_matches_full_model(self):
-        model = Model(
-            ModelArgs(
-                model_type="qwen3",
-                hidden_size=16,
-                num_hidden_layers=1,
-                intermediate_size=32,
-                num_attention_heads=2,
-                rms_norm_eps=1e-6,
-                vocab_size=8,
-                num_key_value_heads=1,
-                max_position_embeddings=16,
-                rope_theta=10_000.0,
-                head_dim=8,
-                tie_word_embeddings=True,
-            )
-        )
+        model = _tiny_qwen()
         trainer = GRPOTrainer(
             model,
             _Tokenizer(),
@@ -103,7 +114,49 @@ class GRPOTrainerTest(unittest.TestCase):
         self.assertTrue(math.isfinite(history[0]["loss"]))
         self.assertTrue(math.isfinite(history[0]["reward"]))
         self.assertTrue(math.isfinite(history[0]["grad_norm"]))
-        self.assertGreater(float(mx.max(mx.abs(model.output.weight - before)).item()), 0)
+        self.assertGreater(
+            float(mx.max(mx.abs(model.output.weight - before)).item()), 0
+        )
+
+    def test_simple_load_and_checkpoint_resume(self):
+        dataset = [{"prompt": [{"role": "user", "content": "a"}], "answer": "1"}]
+        args = GRPOConfig(
+            max_steps=1,
+            num_generations=2,
+            max_completion_length=2,
+            max_seq_length=8,
+            beta=0.1,
+        )
+        lora = LoRAConfig(num_layers=1, rank=2, scale=4.0)
+        with patch("mlx_lm_rl.grpo.load", return_value=(_tiny_qwen(), _Tokenizer())):
+            trainer = GRPOTrainer.from_pretrained(
+                "test-model",
+                reward_funcs=lambda _prompt, completion, _example: len(completion),
+                train_dataset=dataset,
+                args=args,
+                lora=lora,
+            )
+        trainer.train()
+
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = trainer.save_checkpoint(Path(directory) / "checkpoint")
+            self.assertTrue((checkpoint / "adapter_config.json").exists())
+            self.assertTrue((checkpoint / "optimizer.safetensors").exists())
+            load_adapters(_tiny_qwen(), str(checkpoint))
+
+            with patch(
+                "mlx_lm_rl.grpo.load", return_value=(_tiny_qwen(), _Tokenizer())
+            ):
+                resumed = GRPOTrainer.from_pretrained(
+                    "test-model",
+                    reward_funcs=lambda *_args: 0.0,
+                    train_dataset=dataset,
+                    resume_from=checkpoint,
+                )
+
+            self.assertEqual(resumed.step, 1)
+            self.assertEqual(resumed.lora_config, lora)
+            self.assertEqual(resumed.train(), [])
 
 
 if __name__ == "__main__":

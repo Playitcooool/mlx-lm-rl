@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 import math
 import statistics
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -10,13 +11,37 @@ from typing import Any, Callable, Mapping, Sequence
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_flatten
+from mlx.utils import tree_flatten, tree_unflatten
+from mlx_lm import load
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.cache import make_prompt_cache
 from mlx_lm.sample_utils import make_sampler
+from mlx_lm.tuner.utils import linear_to_lora_layers
 
 RewardFunction = Callable[[str, str, Any], float]
 Example = str | Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class LoRAConfig:
+    num_layers: int = 8
+    rank: int = 8
+    scale: float = 20.0
+    dropout: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.num_layers < 1:
+            raise ValueError("num_layers must be greater than zero")
+        if self.rank < 1:
+            raise ValueError("rank must be greater than zero")
+        if self.scale <= 0:
+            raise ValueError("scale must be greater than zero")
+        if not 0 <= self.dropout < 1:
+            raise ValueError("dropout must be in [0, 1)")
+
+    @property
+    def parameters(self) -> dict[str, float | int]:
+        return {"rank": self.rank, "scale": self.scale, "dropout": self.dropout}
 
 
 @dataclass(frozen=True)
@@ -64,7 +89,9 @@ class GRPOConfig:
         if self.beta < 0:
             raise ValueError("beta must be non-negative")
         if self.max_completion_length >= self.max_seq_length:
-            raise ValueError("max_completion_length must be smaller than max_seq_length")
+            raise ValueError(
+                "max_completion_length must be smaller than max_seq_length"
+            )
         if not isinstance(self.seed, int):
             raise TypeError("seed must be an integer")
 
@@ -96,6 +123,7 @@ class GRPOTrainer:
         args: GRPOConfig | None = None,
         optimizer: optim.Optimizer | None = None,
         ref_model: nn.Module | None = None,
+        lora_config: LoRAConfig | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -106,22 +134,88 @@ class GRPOTrainer:
         self.args = args or GRPOConfig()
         self.optimizer = optimizer or optim.Adam(self.args.learning_rate)
         self.ref_model = ref_model
+        self.lora_config = lora_config
+        self.step = 0
 
         if not self.reward_funcs:
             raise ValueError("reward_funcs must contain at least one function")
         if len(self.train_dataset) == 0:
             raise ValueError("train_dataset must not be empty")
-        if self.args.beta and self.ref_model is None:
-            raise ValueError("ref_model is required when beta is greater than zero")
         if self.ref_model is self.model:
             raise ValueError("ref_model must be a separate frozen model")
         if not tree_flatten(self.model.trainable_parameters()):
             raise ValueError(
                 "model has no trainable parameters; enable LoRA or unfreeze layers"
             )
+        self._adapter_modules = [
+            module
+            for _, module in self.model.named_modules()
+            if hasattr(module, "lora_a")
+            and hasattr(module, "lora_b")
+            and hasattr(module, "scale")
+        ]
+        if self.args.beta and self.ref_model is None and not self._adapter_modules:
+            raise ValueError(
+                "ref_model is required for beta > 0 unless the policy uses LoRA"
+            )
 
         mx.random.seed(self.args.seed)
         self._loss_and_grad = nn.value_and_grad(self.model, self._loss)
+        self._compile_step()
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_id: str,
+        *,
+        reward_funcs: RewardFunction | Sequence[RewardFunction],
+        train_dataset: Sequence[Example],
+        args: GRPOConfig | None = None,
+        lora: LoRAConfig | None = None,
+        optimizer: optim.Optimizer | None = None,
+        resume_from: str | Path | None = None,
+        revision: str | None = None,
+        tokenizer_config: dict[str, Any] | None = None,
+    ) -> GRPOTrainer:
+        resume_path = Path(resume_from) if resume_from is not None else None
+        if resume_path is not None:
+            adapter_state = resume_path / "adapter_config.json"
+            trainer_state = resume_path / "trainer_state.json"
+            if lora is None and adapter_state.exists():
+                saved = json.loads(adapter_state.read_text())
+                lora = LoRAConfig(
+                    num_layers=saved["num_layers"], **saved["lora_parameters"]
+                )
+            if args is None and trainer_state.exists():
+                args = GRPOConfig(**json.loads(trainer_state.read_text())["args"])
+
+        model, tokenizer = load(
+            model_id, revision=revision, tokenizer_config=tokenizer_config
+        )
+        model.freeze()
+        lora = lora or LoRAConfig()
+        effective_lora = replace(
+            lora, num_layers=min(lora.num_layers, len(model.layers))
+        )
+        linear_to_lora_layers(
+            model,
+            effective_lora.num_layers,
+            effective_lora.parameters,
+        )
+        trainer = cls(
+            model,
+            tokenizer,
+            reward_funcs,
+            train_dataset,
+            args=args,
+            optimizer=optimizer,
+            lora_config=effective_lora,
+        )
+        if resume_path is not None:
+            trainer.load_checkpoint(resume_path)
+        return trainer
+
+    def _compile_step(self) -> None:
         self._state = [self.model.state, self.optimizer.state, mx.random.state]
 
         @partial(mx.compile, inputs=self._state, outputs=self._state)
@@ -143,17 +237,24 @@ class GRPOTrainer:
 
         self._step = step
 
-    @staticmethod
-    def _prompt(example: Example) -> str:
+    def _prompt(self, example: Example) -> str:
         if isinstance(example, str):
             return example
         try:
             prompt = example["prompt"]
         except KeyError as error:
-            raise ValueError("dataset mappings must contain a 'prompt' field") from error
-        if not isinstance(prompt, str):
-            raise TypeError("dataset prompts must be strings")
-        return prompt
+            raise ValueError(
+                "dataset mappings must contain a 'prompt' field"
+            ) from error
+        if isinstance(prompt, str):
+            return prompt
+        if isinstance(prompt, Sequence):
+            rendered = self.tokenizer.apply_chat_template(
+                prompt, add_generation_prompt=True, tokenize=False
+            )
+            if isinstance(rendered, str):
+                return rendered
+        raise TypeError("dataset prompts must be strings or chat message sequences")
 
     def _eos_token_ids(self) -> list[int]:
         ids = getattr(self.tokenizer, "eos_token_ids", None)
@@ -208,7 +309,9 @@ class GRPOTrainer:
             while unfinished:
                 responses = generator.next_generated()
                 if not responses:
-                    raise RuntimeError("generation ended before every completion finished")
+                    raise RuntimeError(
+                        "generation ended before every completion finished"
+                    )
                 response_logprobs = mx.stack(
                     [response.logprobs for response in responses]
                 )
@@ -274,9 +377,7 @@ class GRPOTrainer:
         if len(tokens) <= max_length:
             return tokens
         if not self.args.truncate_prompts:
-            raise ValueError(
-                "a prompt exceeds max_seq_length - max_completion_length"
-            )
+            raise ValueError("a prompt exceeds max_seq_length - max_completion_length")
         bos_token_id = getattr(self.tokenizer, "bos_token_id", None)
         if max_length > 1 and bos_token_id is not None and tokens[0] == bos_token_id:
             return [tokens[0], *tokens[-(max_length - 1) :]]
@@ -353,11 +454,24 @@ class GRPOTrainer:
         old_logprobs = mx.stack(old_logprob_rows)
         ref_logprobs = mx.zeros_like(old_logprobs)
         if self.args.beta:
-            self.ref_model.eval()
-            ref_logprobs = mx.stop_gradient(
-                self._selected_logprobs(self.ref_model, tokens, positions)
-            )
-            mx.eval(ref_logprobs)
+            if self.ref_model is not None:
+                self.ref_model.eval()
+                ref_logprobs = mx.stop_gradient(
+                    self._selected_logprobs(self.ref_model, tokens, positions)
+                )
+                mx.eval(ref_logprobs)
+            else:
+                scales = [module.scale for module in self._adapter_modules]
+                try:
+                    for module in self._adapter_modules:
+                        module.scale = 0.0
+                    ref_logprobs = mx.stop_gradient(
+                        self._selected_logprobs(self.model, tokens, positions)
+                    )
+                    mx.eval(ref_logprobs)
+                finally:
+                    for module, scale in zip(self._adapter_modules, scales):
+                        module.scale = scale
 
         return _RolloutBatch(
             tokens=tokens,
@@ -381,9 +495,7 @@ class GRPOTrainer:
     ) -> tuple[mx.array, mx.array, mx.array]:
         logprobs = self._selected_logprobs(model, tokens, positions)
         ratio = mx.exp(logprobs - old_logprobs)
-        clipped_ratio = mx.clip(
-            ratio, 1 - self.args.epsilon, 1 + self.args.epsilon
-        )
+        clipped_ratio = mx.clip(ratio, 1 - self.args.epsilon, 1 + self.args.epsilon)
         surrogate = mx.minimum(ratio * advantages, clipped_ratio * advantages)
         token_loss = -surrogate
 
@@ -404,7 +516,7 @@ class GRPOTrainer:
 
     def train(self) -> list[dict[str, float | int]]:
         history = []
-        for step in range(1, self.args.max_steps + 1):
+        for step in range(self.step + 1, self.args.max_steps + 1):
             start = (step - 1) * self.args.batch_size
             examples = [
                 self.train_dataset[(start + offset) % len(self.train_dataset)]
@@ -437,6 +549,7 @@ class GRPOTrainer:
                 "grad_norm": statistics.fmean(grad_norms),
             }
             history.append(metrics)
+            self.step = step
             if step % self.args.report_every == 0 or step == self.args.max_steps:
                 print(
                     f"Step {step}: loss {metrics['loss']:.4f}, "
@@ -447,8 +560,57 @@ class GRPOTrainer:
                 )
         return history
 
-    def save_adapter(self, path: str | Path = "adapters.safetensors") -> None:
+    def save_weights(self, path: str | Path = "adapters.safetensors") -> Path:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         weights = dict(tree_flatten(self.model.trainable_parameters()))
         mx.save_safetensors(str(path), weights)
+        return path
+
+    def save_adapter(self, path: str | Path = "adapters") -> Path:
+        if self.lora_config is None:
+            raise ValueError(
+                "lora_config is required for an mlx_lm-compatible adapter; "
+                "use save_weights() for manually prepared models"
+            )
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        weights_path = self.save_weights(path / "adapters.safetensors")
+        adapter_config = {
+            "fine_tune_type": "lora",
+            "num_layers": self.lora_config.num_layers,
+            "lora_parameters": self.lora_config.parameters,
+        }
+        (path / "adapter_config.json").write_text(
+            json.dumps(adapter_config, indent=2) + "\n"
+        )
+        return weights_path
+
+    def save_checkpoint(self, path: str | Path = "checkpoint") -> Path:
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        if self.lora_config is None:
+            self.save_weights(path / "adapters.safetensors")
+        else:
+            self.save_adapter(path)
+        mx.save_safetensors(
+            str(path / "optimizer.safetensors"),
+            dict(tree_flatten(self.optimizer.state)),
+        )
+        state = {"format_version": 1, "step": self.step, "args": asdict(self.args)}
+        (path / "trainer_state.json").write_text(json.dumps(state, indent=2) + "\n")
+        return path
+
+    def load_checkpoint(self, path: str | Path) -> None:
+        path = Path(path)
+        weights_path = path / "adapters.safetensors"
+        state_path = path / "trainer_state.json"
+        if not weights_path.exists() or not state_path.exists():
+            raise FileNotFoundError(f"invalid checkpoint directory: {path}")
+        self.model.load_weights(str(weights_path), strict=False)
+        optimizer_path = path / "optimizer.safetensors"
+        if optimizer_path.exists():
+            self.optimizer.state = tree_unflatten(list(mx.load(optimizer_path).items()))
+            mx.eval(self.optimizer.state)
+        self.step = int(json.loads(state_path.read_text())["step"])
+        self._compile_step()
