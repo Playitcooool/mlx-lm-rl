@@ -1,5 +1,10 @@
 .DS_Store
+.ruff_cache/
 .venv/
 __pycache__/
 *.py[cod]
 adapters.safetensors
+adapters/
+checkpoint/
+dist/
+outputs/
