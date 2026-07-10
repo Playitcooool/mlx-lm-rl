@@ -7,4 +7,5 @@
 - Add optimized batched generation, shared prompt caches, completion-only logits,
   compiled updates, and completion microbatching.
 - Add one-call LoRA setup, chat prompts, adapter export, checkpoints, resume,
-  deterministic shuffling, prompt truncation, and runtime safety controls.
+  deterministic shuffling and resumed rollouts, prompt truncation, atomic saves,
+  and runtime safety controls.

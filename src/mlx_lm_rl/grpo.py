@@ -37,8 +37,8 @@ class LoRAConfig:
             raise ValueError("rank must be greater than zero")
         if self.scale <= 0:
             raise ValueError("scale must be greater than zero")
-        if not 0 <= self.dropout < 1:
-            raise ValueError("dropout must be in [0, 1)")
+        if self.dropout != 0:
+            raise ValueError("dropout must be zero for GRPO policy consistency")
 
     @property
     def parameters(self) -> dict[str, float | int]:
@@ -119,8 +119,8 @@ class _RolloutBatch:
 class GRPOTrainer:
     """Minimal Group Relative Policy Optimization trainer for MLX language models.
 
-    Prompts must already contain any desired chat template. Reward functions receive
-    ``(prompt, completion, dataset_example)`` and their scalar outputs are summed.
+    Prompts may be strings or chat-message sequences. Reward functions receive
+    ``(rendered_prompt, completion, dataset_example)`` and scalar outputs are summed.
     """
 
     def __init__(
@@ -184,6 +184,7 @@ class GRPOTrainer:
         lora: LoRAConfig | None = None,
         optimizer: optim.Optimizer | None = None,
         resume_from: str | Path | None = None,
+        max_steps: int | None = None,
         revision: str | None = None,
         tokenizer_config: dict[str, Any] | None = None,
     ) -> GRPOTrainer:
@@ -191,19 +192,29 @@ class GRPOTrainer:
         if resume_path is not None:
             adapter_state = resume_path / "adapter_config.json"
             trainer_state = resume_path / "trainer_state.json"
+            weights_state = resume_path / "adapters.safetensors"
+            if not trainer_state.exists() or not weights_state.exists():
+                raise FileNotFoundError(f"invalid checkpoint directory: {resume_path}")
+            saved_trainer = json.loads(trainer_state.read_text(encoding="utf-8"))
+            if saved_trainer.get("format_version") != 1:
+                raise ValueError("unsupported checkpoint format")
             if lora is None and adapter_state.exists():
-                saved = json.loads(adapter_state.read_text())
+                saved = json.loads(adapter_state.read_text(encoding="utf-8"))
                 lora = LoRAConfig(
                     num_layers=saved["num_layers"], **saved["lora_parameters"]
                 )
-            if args is None and trainer_state.exists():
-                args = GRPOConfig(**json.loads(trainer_state.read_text())["args"])
+            if args is None:
+                args = GRPOConfig(**saved_trainer["args"])
+        if max_steps is not None:
+            args = replace(args or GRPOConfig(), max_steps=max_steps)
 
         model, tokenizer = load(
             model_id, revision=revision, tokenizer_config=tokenizer_config
         )
         model.freeze()
         lora = lora or LoRAConfig()
+        args = args or GRPOConfig()
+        mx.random.seed(args.seed)
         effective_lora = replace(
             lora, num_layers=min(lora.num_layers, len(model.layers))
         )
@@ -226,7 +237,7 @@ class GRPOTrainer:
         return trainer
 
     def _compile_step(self) -> None:
-        self._state = [self.model.state, self.optimizer.state, mx.random.state]
+        self._state = [self.model.state, self.optimizer.state]
 
         @partial(mx.compile, inputs=self._state, outputs=self._state)
         def step(tokens, positions, old_logprobs, ref_logprobs, advantages, mask):
@@ -602,6 +613,7 @@ class GRPOTrainer:
     def train(self) -> list[dict[str, float | int]]:
         history = []
         for step in range(self.step + 1, self.args.max_steps + 1):
+            mx.random.seed((self.args.seed + step - 1) % (2**32))
             start = (step - 1) * self.args.batch_size
             examples = [
                 self._dataset_example(start + offset)
@@ -645,8 +657,32 @@ class GRPOTrainer:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         weights = dict(tree_flatten(self.model.trainable_parameters()))
-        mx.save_safetensors(str(path), weights)
+        self._save_safetensors(path, weights)
         return path
+
+    @staticmethod
+    def _save_safetensors(path: Path, arrays: dict[str, mx.array]) -> None:
+        temporary = path.with_name(f".{path.name}.tmp.safetensors")
+        try:
+            mx.save_safetensors(str(temporary), arrays)
+            temporary.replace(path)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+    @staticmethod
+    def _write_json(path: Path, value: Any) -> None:
+        temporary = path.with_name(f".{path.name}.tmp")
+        try:
+            temporary.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+            temporary.replace(path)
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+    def _optimizer_name(self) -> str:
+        cls = type(self.optimizer)
+        return f"{cls.__module__}.{cls.__qualname__}"
 
     def save_adapter(self, path: str | Path = "adapters") -> Path:
         if self.lora_config is None:
@@ -662,9 +698,7 @@ class GRPOTrainer:
             "num_layers": self.lora_config.num_layers,
             "lora_parameters": self.lora_config.parameters,
         }
-        (path / "adapter_config.json").write_text(
-            json.dumps(adapter_config, indent=2) + "\n"
-        )
+        self._write_json(path / "adapter_config.json", adapter_config)
         return weights_path
 
     def save_checkpoint(self, path: str | Path = "checkpoint") -> Path:
@@ -674,12 +708,16 @@ class GRPOTrainer:
             self.save_weights(path / "adapters.safetensors")
         else:
             self.save_adapter(path)
-        mx.save_safetensors(
-            str(path / "optimizer.safetensors"),
-            dict(tree_flatten(self.optimizer.state)),
+        self._save_safetensors(
+            path / "optimizer.safetensors", dict(tree_flatten(self.optimizer.state))
         )
-        state = {"format_version": 1, "step": self.step, "args": asdict(self.args)}
-        (path / "trainer_state.json").write_text(json.dumps(state, indent=2) + "\n")
+        state = {
+            "format_version": 1,
+            "step": self.step,
+            "optimizer": self._optimizer_name(),
+            "args": asdict(self.args),
+        }
+        self._write_json(path / "trainer_state.json", state)
         return path
 
     def load_checkpoint(self, path: str | Path) -> None:
@@ -688,10 +726,17 @@ class GRPOTrainer:
         state_path = path / "trainer_state.json"
         if not weights_path.exists() or not state_path.exists():
             raise FileNotFoundError(f"invalid checkpoint directory: {path}")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if state.get("format_version") != 1:
+            raise ValueError("unsupported checkpoint format")
+        if state.get("optimizer") != self._optimizer_name():
+            raise ValueError(
+                f"checkpoint uses {state.get('optimizer')}, not {self._optimizer_name()}"
+            )
         self.model.load_weights(str(weights_path), strict=False)
         optimizer_path = path / "optimizer.safetensors"
         if optimizer_path.exists():
             self.optimizer.state = tree_unflatten(list(mx.load(optimizer_path).items()))
             mx.eval(self.optimizer.state)
-        self.step = int(json.loads(state_path.read_text())["step"])
+        self.step = int(state["step"])
         self._compile_step()

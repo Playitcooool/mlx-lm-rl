@@ -43,7 +43,8 @@ trainer.save_adapter("adapters")
 ```
 
 `from_pretrained` loads the model, freezes it, and applies LoRA. Pass a
-`LoRAConfig` to change the number of adapted layers, rank, scale, or dropout.
+`LoRAConfig` to change the number of adapted layers, rank, or scale. Dropout is
+kept at zero so rollout and update policy probabilities remain consistent.
 The lower-level constructor remains available for already-loaded or full-tuning
 models.
 
@@ -89,6 +90,7 @@ trainer = GRPOTrainer.from_pretrained(
     reward_funcs=exact_answer_reward,
     train_dataset=dataset,
     resume_from="checkpoint",
+    max_steps=200,
 )
 trainer.train()
 ```

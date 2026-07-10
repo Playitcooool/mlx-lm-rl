@@ -154,11 +154,13 @@ class GRPOTrainerTest(unittest.TestCase):
                     reward_funcs=lambda *_args: 0.0,
                     train_dataset=dataset,
                     resume_from=checkpoint,
+                    max_steps=2,
                 )
 
             self.assertEqual(resumed.step, 1)
             self.assertEqual(resumed.lora_config, lora)
-            self.assertEqual(resumed.train(), [])
+            self.assertEqual(len(resumed.train()), 1)
+            self.assertEqual(resumed.step, 2)
 
     def test_microbatch_matches_full_batch_and_checkpoints(self):
         initial = _TinyLM()
@@ -215,6 +217,69 @@ class GRPOTrainerTest(unittest.TestCase):
                         ).item()
                     )
                 )
+
+    def test_resumed_training_matches_uninterrupted_training(self):
+        initial_weights = list(tree_flatten(_TinyLM().parameters()))
+
+        def reward(_prompt, completion, _example):
+            return sum(map(int, completion))
+
+        full_model = _TinyLM().load_weights(initial_weights)
+        full = GRPOTrainer(
+            full_model,
+            _Tokenizer(),
+            reward,
+            ["a"],
+            GRPOConfig(
+                max_steps=2,
+                num_generations=4,
+                max_completion_length=2,
+                max_seq_length=8,
+            ),
+        )
+        full.train()
+
+        split_model = _TinyLM().load_weights(initial_weights)
+        split = GRPOTrainer(
+            split_model,
+            _Tokenizer(),
+            reward,
+            ["a"],
+            GRPOConfig(
+                max_steps=1,
+                num_generations=4,
+                max_completion_length=2,
+                max_seq_length=8,
+            ),
+        )
+        split.train()
+
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = split.save_checkpoint(directory)
+            resumed_model = _TinyLM().load_weights(initial_weights)
+            resumed = GRPOTrainer(
+                resumed_model,
+                _Tokenizer(),
+                reward,
+                ["a"],
+                GRPOConfig(
+                    max_steps=2,
+                    num_generations=4,
+                    max_completion_length=2,
+                    max_seq_length=8,
+                ),
+            )
+            resumed.load_checkpoint(checkpoint)
+            resumed.train()
+
+        for (full_name, full_weight), (resumed_name, resumed_weight) in zip(
+            tree_flatten(full_model.parameters()),
+            tree_flatten(resumed_model.parameters()),
+        ):
+            self.assertEqual(full_name, resumed_name)
+            self.assertTrue(
+                bool(mx.allclose(full_weight, resumed_weight, rtol=1e-5).item())
+            )
 
 
 if __name__ == "__main__":
