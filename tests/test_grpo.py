@@ -42,7 +42,7 @@ class _TinyLM(nn.Module):
         return []
 
 
-def _tiny_qwen():
+def _tiny_qwen(tie_word_embeddings=True):
     return Model(
         ModelArgs(
             model_type="qwen3",
@@ -56,35 +56,37 @@ def _tiny_qwen():
             max_position_embeddings=16,
             rope_theta=10_000.0,
             head_dim=8,
-            tie_word_embeddings=True,
+            tie_word_embeddings=tie_word_embeddings,
         )
     )
 
 
 class GRPOTrainerTest(unittest.TestCase):
     def test_completion_only_projection_matches_full_model(self):
-        model = _tiny_qwen()
-        trainer = GRPOTrainer(
-            model,
-            _Tokenizer(),
-            lambda *_args: 0.0,
-            ["a"],
-            GRPOConfig(max_steps=1, num_generations=2),
-        )
-        tokens = mx.array([[1, 2, 3, 4], [2, 3, 4, 5]])
-        positions = mx.array([[1, 2], [1, 2]])
+        for tied in (True, False):
+            with self.subTest(tied=tied):
+                model = _tiny_qwen(tied)
+                trainer = GRPOTrainer(
+                    model,
+                    _Tokenizer(),
+                    lambda *_args: 0.0,
+                    ["a"],
+                    GRPOConfig(max_steps=1, num_generations=2),
+                )
+                tokens = mx.array([[1, 2, 3, 4], [2, 3, 4, 5]])
+                positions = mx.array([[1, 2], [1, 2]])
 
-        actual = trainer._selected_logprobs(model, tokens, positions)
-        logits = model(tokens[:, :-1])
-        batch = mx.arange(2)[:, None]
-        logits = logits[batch, positions]
-        expected = mx.take_along_axis(
-            logits - mx.logsumexp(logits, axis=-1, keepdims=True),
-            tokens[:, 1:][batch, positions][..., None],
-            axis=-1,
-        ).squeeze(-1)
+                actual = trainer._selected_logprobs(model, tokens, positions)
+                logits = model(tokens[:, :-1])
+                batch = mx.arange(2)[:, None]
+                logits = logits[batch, positions]
+                expected = mx.take_along_axis(
+                    logits - mx.logsumexp(logits, axis=-1, keepdims=True),
+                    tokens[:, 1:][batch, positions][..., None],
+                    axis=-1,
+                ).squeeze(-1)
 
-        self.assertTrue(bool(mx.allclose(actual, expected).item()))
+                self.assertTrue(bool(mx.allclose(actual, expected).item()))
 
     def test_one_training_step(self):
         mx.random.seed(0)
