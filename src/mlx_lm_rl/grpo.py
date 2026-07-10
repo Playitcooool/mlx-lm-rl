@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import statistics
 from dataclasses import asdict, dataclass, replace
 from functools import partial
@@ -11,7 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
-from mlx.utils import tree_flatten, tree_unflatten
+from mlx.utils import tree_flatten, tree_map, tree_unflatten
 from mlx_lm import load
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.cache import make_prompt_cache
@@ -50,6 +51,7 @@ class GRPOConfig:
     batch_size: int = 1
     num_generations: int = 4
     generation_batch_size: int | None = None
+    micro_batch_size: int | None = None
     num_iterations: int = 1
     max_completion_length: int = 128
     max_seq_length: int = 2048
@@ -60,7 +62,10 @@ class GRPOConfig:
     beta: float = 0.0
     max_grad_norm: float = 1.0
     truncate_prompts: bool = True
+    shuffle: bool = True
     seed: int = 0
+    checkpoint_every: int | None = None
+    output_dir: str = "outputs"
     report_every: int = 1
 
     def __post_init__(self) -> None:
@@ -82,6 +87,10 @@ class GRPOConfig:
             raise ValueError("num_generations must be at least 2")
         if self.generation_batch_size is not None and self.generation_batch_size < 1:
             raise ValueError("generation_batch_size must be greater than zero")
+        if self.micro_batch_size is not None and self.micro_batch_size < 1:
+            raise ValueError("micro_batch_size must be greater than zero")
+        if self.checkpoint_every is not None and self.checkpoint_every < 1:
+            raise ValueError("checkpoint_every must be greater than zero")
         if not 0 < self.top_p <= 1:
             raise ValueError("top_p must be in (0, 1]")
         if not 0 <= self.epsilon < 1:
@@ -136,6 +145,7 @@ class GRPOTrainer:
         self.ref_model = ref_model
         self.lora_config = lora_config
         self.step = 0
+        self._dataset_orders: dict[int, list[int]] = {}
 
         if not self.reward_funcs:
             raise ValueError("reward_funcs must contain at least one function")
@@ -235,7 +245,16 @@ class GRPOTrainer:
             self.optimizer.update(self.model, gradients)
             return (*metrics, grad_norm)
 
+        @partial(mx.compile, inputs=self._state, outputs=self._state)
+        def apply_gradients(gradients):
+            gradients, grad_norm = optim.clip_grad_norm(
+                gradients, self.args.max_grad_norm
+            )
+            self.optimizer.update(self.model, gradients)
+            return grad_norm
+
         self._step = step
+        self._apply_gradients = apply_gradients
 
     def _prompt(self, example: Example) -> str:
         if isinstance(example, str):
@@ -514,31 +533,89 @@ class GRPOTrainer:
         clip_fraction = ((clipped * mask).sum(axis=-1) / token_counts).mean()
         return loss, mean_kl, clip_fraction
 
+    def _microbatch_step(
+        self, batch: _RolloutBatch, micro_batch_size: int
+    ) -> tuple[float, float, float, float]:
+        total = batch.tokens.shape[0]
+        accumulated_gradients = None
+        metric_sums = [0.0, 0.0, 0.0]
+        arrays = (
+            batch.tokens,
+            batch.positions,
+            batch.old_logprobs,
+            batch.ref_logprobs,
+            batch.advantages,
+            batch.mask,
+        )
+        for start in range(0, total, micro_batch_size):
+            end = min(start + micro_batch_size, total)
+            weight = (end - start) / total
+            metrics, gradients = self._loss_and_grad(
+                self.model, *(array[start:end] for array in arrays)
+            )
+            if accumulated_gradients is None:
+                accumulated_gradients = tree_map(
+                    lambda gradient: gradient * weight, gradients
+                )
+            else:
+                accumulated_gradients = tree_map(
+                    lambda accumulated, gradient: accumulated + gradient * weight,
+                    accumulated_gradients,
+                    gradients,
+                )
+            mx.eval(metrics, accumulated_gradients)
+            for index, metric in enumerate(metrics):
+                metric_sums[index] += float(metric.item()) * weight
+
+        grad_norm = self._apply_gradients(accumulated_gradients)
+        mx.eval(self._state, grad_norm)
+        return (*metric_sums, float(grad_norm.item()))
+
+    def _training_step(self, batch: _RolloutBatch) -> tuple[float, float, float, float]:
+        micro_batch_size = self.args.micro_batch_size
+        if micro_batch_size is not None and micro_batch_size < batch.tokens.shape[0]:
+            return self._microbatch_step(batch, micro_batch_size)
+
+        loss, kl, clip_fraction, grad_norm = self._step(
+            batch.tokens,
+            batch.positions,
+            batch.old_logprobs,
+            batch.ref_logprobs,
+            batch.advantages,
+            batch.mask,
+        )
+        mx.eval(self._state, loss, kl, clip_fraction, grad_norm)
+        return tuple(
+            float(value.item()) for value in (loss, kl, clip_fraction, grad_norm)
+        )
+
+    def _dataset_example(self, position: int) -> Example:
+        size = len(self.train_dataset)
+        epoch, offset = divmod(position, size)
+        if epoch not in self._dataset_orders:
+            order = list(range(size))
+            if self.args.shuffle:
+                random.Random(self.args.seed + epoch).shuffle(order)
+            self._dataset_orders[epoch] = order
+        return self.train_dataset[self._dataset_orders[epoch][offset]]
+
     def train(self) -> list[dict[str, float | int]]:
         history = []
         for step in range(self.step + 1, self.args.max_steps + 1):
             start = (step - 1) * self.args.batch_size
             examples = [
-                self.train_dataset[(start + offset) % len(self.train_dataset)]
+                self._dataset_example(start + offset)
                 for offset in range(self.args.batch_size)
             ]
             batch = self._prepare_rollout(examples)
 
             losses, kls, clip_fractions, grad_norms = [], [], [], []
             for _ in range(self.args.num_iterations):
-                loss, kl, clip_fraction, grad_norm = self._step(
-                    batch.tokens,
-                    batch.positions,
-                    batch.old_logprobs,
-                    batch.ref_logprobs,
-                    batch.advantages,
-                    batch.mask,
-                )
-                mx.eval(self._state, loss, kl, clip_fraction, grad_norm)
-                losses.append(float(loss.item()))
-                kls.append(float(kl.item()))
-                clip_fractions.append(float(clip_fraction.item()))
-                grad_norms.append(float(grad_norm.item()))
+                loss, kl, clip_fraction, grad_norm = self._training_step(batch)
+                losses.append(loss)
+                kls.append(kl)
+                clip_fractions.append(clip_fraction)
+                grad_norms.append(grad_norm)
 
             metrics = {
                 "step": step,
@@ -550,6 +627,10 @@ class GRPOTrainer:
             }
             history.append(metrics)
             self.step = step
+            if self.args.checkpoint_every and step % self.args.checkpoint_every == 0:
+                self.save_checkpoint(
+                    Path(self.args.output_dir) / f"checkpoint-{step:07d}"
+                )
             if step % self.args.report_every == 0 or step == self.args.max_steps:
                 print(
                     f"Step {step}: loss {metrics['loss']:.4f}, "

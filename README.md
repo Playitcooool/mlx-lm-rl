@@ -37,8 +37,9 @@ The trainer reuses each prompt's KV cache across its generation group, projects
 vocabulary logits only for completion positions, and compiles the MLX update step.
 For best Metal utilization, raise `batch_size * num_generations` until memory is
 nearly full. On smaller-memory machines, set `generation_batch_size` to cap the
-number of concurrent completions. Long prompts are left-truncated by default;
-set `truncate_prompts=False` to fail instead.
+number of concurrent completions and `micro_batch_size` to cap update memory.
+Long prompts are left-truncated by default; set `truncate_prompts=False` to fail
+instead. Set `checkpoint_every` to periodically save under `output_dir`.
 
 Resume with the same one-call interface:
 

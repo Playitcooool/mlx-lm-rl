@@ -6,6 +6,8 @@ from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx.optimizers as optim
+from mlx.utils import tree_flatten
 from mlx_lm.models.qwen3 import Model, ModelArgs
 from mlx_lm.tuner.utils import load_adapters
 
@@ -157,6 +159,62 @@ class GRPOTrainerTest(unittest.TestCase):
             self.assertEqual(resumed.step, 1)
             self.assertEqual(resumed.lora_config, lora)
             self.assertEqual(resumed.train(), [])
+
+    def test_microbatch_matches_full_batch_and_checkpoints(self):
+        initial = _TinyLM()
+        initial_weights = list(tree_flatten(initial.parameters()))
+
+        full_model = _TinyLM().load_weights(initial_weights)
+        full = GRPOTrainer(
+            full_model,
+            _Tokenizer(),
+            lambda _prompt, completion, _example: sum(map(int, completion)),
+            ["a"],
+            GRPOConfig(
+                max_steps=1,
+                num_generations=4,
+                max_completion_length=2,
+                max_seq_length=8,
+            ),
+            optimizer=optim.SGD(learning_rate=1e-3),
+        )
+        full.train()
+
+        with tempfile.TemporaryDirectory() as directory:
+            micro_model = _TinyLM().load_weights(initial_weights)
+            micro = GRPOTrainer(
+                micro_model,
+                _Tokenizer(),
+                lambda _prompt, completion, _example: sum(map(int, completion)),
+                ["a"],
+                GRPOConfig(
+                    max_steps=1,
+                    num_generations=4,
+                    micro_batch_size=1,
+                    max_completion_length=2,
+                    max_seq_length=8,
+                    checkpoint_every=1,
+                    output_dir=directory,
+                ),
+                optimizer=optim.SGD(learning_rate=1e-3),
+            )
+            micro.train()
+
+            self.assertTrue(
+                (Path(directory) / "checkpoint-0000001" / "trainer_state.json").exists()
+            )
+            for (full_name, full_weight), (micro_name, micro_weight) in zip(
+                tree_flatten(full_model.parameters()),
+                tree_flatten(micro_model.parameters()),
+            ):
+                self.assertEqual(full_name, micro_name)
+                self.assertTrue(
+                    bool(
+                        mx.allclose(
+                            full_weight, micro_weight, rtol=1e-4, atol=1e-5
+                        ).item()
+                    )
+                )
 
 
 if __name__ == "__main__":
