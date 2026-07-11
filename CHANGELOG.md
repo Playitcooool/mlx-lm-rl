@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add deterministic full-dataset reward evaluation without changing training
+  state, optimizer state, model mode, or random state.
 - Add TRL-style batched rewards with dataset columns, MLX-array results,
   per-function weights, optional `None` values, and reward diagnostics.
 - Add DAPO and Dr.GRPO objectives, configurable reward scaling, asymmetric

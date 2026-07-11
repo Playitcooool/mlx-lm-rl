@@ -70,6 +70,24 @@ also available. Reward scaling accepts `"group"` (default), `"batch"`, or
 Set `mask_truncated_completions=True` to exclude completions that hit
 `max_completion_length`; every step reports their fraction.
 
+## Evaluation
+
+Pass `eval_dataset` to the trainer and call `evaluate()` to score the complete
+dataset without optimizer updates:
+
+```python
+trainer = GRPOTrainer.from_pretrained(
+    "mlx-community/Qwen3-0.6B-4bit",
+    reward_funcs=exact_answer_reward,
+    train_dataset=dataset,
+    eval_dataset=dataset,
+)
+metrics = trainer.evaluate()
+```
+
+Evaluation is deterministically seeded and restores the model mode plus Python
+and MLX random state, so it does not change resumed training.
+
 ## Memory and speed
 
 The trainer:

@@ -1,4 +1,5 @@
 import math
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -273,6 +274,63 @@ class GRPOTrainerTest(unittest.TestCase):
                 [example],
                 GRPOConfig(max_steps=1, num_generations=2, reward_weights=[1.0]),
             )
+
+    def test_evaluate_is_deterministic_and_side_effect_free(self):
+        def token_reward(completions, completion_ids, **_):
+            return mx.array([sum(tokens) for tokens in completion_ids])
+
+        trainer = GRPOTrainer(
+            _TinyLM(),
+            _Tokenizer(),
+            token_reward,
+            ["a"],
+            GRPOConfig(
+                max_steps=1,
+                num_generations=2,
+                max_completion_length=2,
+                max_seq_length=8,
+                seed=11,
+            ),
+            eval_dataset=["b", "c"],
+        )
+        trainer.train()
+        trainer.model.train()
+
+        model_before = [
+            (name, mx.array(value))
+            for name, value in tree_flatten(trainer.model.parameters())
+        ]
+        optimizer_before = [
+            (name, mx.array(value))
+            for name, value in tree_flatten(trainer.optimizer.state)
+        ]
+        mx.eval([value for _, value in model_before + optimizer_before])
+        mx.random.seed(99)
+        mlx_random_before = [mx.array(state) for state in mx.random.state]
+        mx.eval(mlx_random_before)
+        random.seed(99)
+        python_random_before = random.getstate()
+
+        first = trainer.evaluate()
+        second = trainer.evaluate()
+
+        self.assertEqual(first, second)
+        self.assertEqual(first["eval_samples"], 2)
+        self.assertEqual(first["eval_completions"], 4)
+        self.assertEqual(trainer.step, 1)
+        self.assertTrue(trainer.model.training)
+        self.assertEqual(random.getstate(), python_random_before)
+        for actual, expected in zip(mx.random.state, mlx_random_before):
+            self.assertTrue(bool(mx.array_equal(actual, expected).item()))
+        for before, after in (
+            (model_before, tree_flatten(trainer.model.parameters())),
+            (optimizer_before, tree_flatten(trainer.optimizer.state)),
+        ):
+            for (before_name, before_value), (after_name, after_value) in zip(
+                before, after
+            ):
+                self.assertEqual(before_name, after_name)
+                self.assertTrue(bool(mx.array_equal(before_value, after_value).item()))
 
     def test_reference_requires_only_lora_trainables(self):
         model = _tiny_qwen()

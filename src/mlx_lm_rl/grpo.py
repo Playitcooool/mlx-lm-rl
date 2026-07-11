@@ -145,8 +145,8 @@ class _RolloutBatch:
 class GRPOTrainer:
     """Minimal Group Relative Policy Optimization trainer for MLX language models.
 
-    Prompts may be strings or chat-message sequences. Reward functions receive
-    ``(rendered_prompt, completion, dataset_example)`` and scalar outputs are summed.
+    Prompts may be strings or chat-message sequences. Reward functions can use
+    the scalar legacy contract or a TRL-style batched ``completions`` parameter.
     """
 
     def __init__(
@@ -159,6 +159,7 @@ class GRPOTrainer:
         optimizer: optim.Optimizer | None = None,
         ref_model: nn.Module | None = None,
         lora_config: LoRAConfig | None = None,
+        eval_dataset: Sequence[Example] | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -166,6 +167,7 @@ class GRPOTrainer:
             [reward_funcs] if callable(reward_funcs) else list(reward_funcs)
         )
         self.train_dataset = train_dataset
+        self.eval_dataset = eval_dataset
         self.args = args or GRPOConfig()
         self.optimizer = optimizer or optim.Adam(self.args.learning_rate)
         self.ref_model = ref_model
@@ -202,6 +204,8 @@ class GRPOTrainer:
             )
         if len(self.train_dataset) == 0:
             raise ValueError("train_dataset must not be empty")
+        if self.eval_dataset is not None and len(self.eval_dataset) == 0:
+            raise ValueError("eval_dataset must not be empty")
         if self.ref_model is self.model:
             raise ValueError("ref_model must be a separate frozen model")
         trainable_parameters = tree_flatten(self.model.trainable_parameters())
@@ -237,6 +241,7 @@ class GRPOTrainer:
         *,
         reward_funcs: RewardFunction | Sequence[RewardFunction],
         train_dataset: Sequence[Example],
+        eval_dataset: Sequence[Example] | None = None,
         args: GRPOConfig | None = None,
         lora: LoRAConfig | None = None,
         optimizer: optim.Optimizer | None = None,
@@ -292,6 +297,7 @@ class GRPOTrainer:
             args=args,
             optimizer=optimizer,
             lora_config=effective_lora,
+            eval_dataset=eval_dataset,
         )
         if resume_path is not None:
             trainer.load_checkpoint(resume_path)
@@ -856,6 +862,62 @@ class GRPOTrainer:
                 random.Random(self.args.seed + epoch).shuffle(order)
             self._dataset_orders[epoch] = order
         return self.train_dataset[self._dataset_orders[epoch][offset]]
+
+    def evaluate(
+        self, eval_dataset: Sequence[Example] | None = None
+    ) -> dict[str, float | int]:
+        dataset = eval_dataset if eval_dataset is not None else self.eval_dataset
+        if dataset is None:
+            raise ValueError("eval_dataset is required")
+        if len(dataset) == 0:
+            raise ValueError("eval_dataset must not be empty")
+
+        mlx_random_state = [mx.array(state) for state in mx.random.state]
+        mx.eval(mlx_random_state)
+        python_random_state = random.getstate()
+        was_training = self.model.training
+        rewards: list[float] = []
+        completion_lengths: list[float] = []
+        truncated = 0.0
+        zero_std_groups = 0.0
+        try:
+            mx.random.seed(self.args.seed)
+            random.seed(self.args.seed)
+            for start in range(0, len(dataset), self.args.batch_size):
+                examples = [
+                    dataset[index]
+                    for index in range(
+                        start, min(start + self.args.batch_size, len(dataset))
+                    )
+                ]
+                batch = self._prepare_rollout(examples)
+                rewards.extend(batch.rewards)
+                completion_lengths.extend(batch.completion_counts.tolist())
+                truncated += batch.truncated_fraction * len(batch.rewards)
+                zero_std_groups += batch.reward_metrics["frac_reward_zero_std"] * len(
+                    examples
+                )
+        finally:
+            self.model.train(was_training)
+            mx.random.state = mlx_random_state
+            random.setstate(python_random_state)
+
+        metrics: dict[str, float | int] = {
+            "eval_samples": len(dataset),
+            "eval_completions": len(rewards),
+            "eval_reward": statistics.fmean(rewards),
+            "eval_reward_std": statistics.stdev(rewards),
+            "eval_completion_length": statistics.fmean(completion_lengths),
+            "eval_truncated_fraction": truncated / len(rewards),
+            "eval_frac_reward_zero_std": zero_std_groups / len(dataset),
+        }
+        print(
+            f"Evaluation: reward {metrics['eval_reward']:.4f} ± "
+            f"{metrics['eval_reward_std']:.4f}, "
+            f"truncated {metrics['eval_truncated_fraction']:.2%}",
+            flush=True,
+        )
+        return metrics
 
     def train(self) -> list[dict[str, float | int]]:
         history = []
