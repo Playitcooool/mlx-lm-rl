@@ -17,7 +17,7 @@ from mlx.utils import tree_flatten, tree_map, tree_unflatten
 from mlx_lm import load
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.cache import make_prompt_cache
-from mlx_lm.sample_utils import make_sampler
+from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.tuner.utils import linear_to_lora_layers
 
 RewardFunction = Callable[..., Any]
@@ -59,6 +59,11 @@ class GRPOConfig:
     learning_rate: float = 1e-6
     temperature: float = 1.0
     top_p: float = 1.0
+    top_k: int = 0
+    min_p: float = 0.0
+    repetition_penalty: float = 1.0
+    repetition_context_size: int = 20
+    chat_template_kwargs: dict[str, Any] | None = None
     epsilon: float = 0.2
     epsilon_high: float | None = None
     beta: float = 0.0
@@ -99,6 +104,22 @@ class GRPOConfig:
             raise ValueError("checkpoint_every must be greater than zero")
         if not 0 < self.top_p <= 1:
             raise ValueError("top_p must be in (0, 1]")
+        if self.top_k < 0:
+            raise ValueError("top_k must be non-negative")
+        if not 0 <= self.min_p <= 1:
+            raise ValueError("min_p must be in [0, 1]")
+        if self.repetition_penalty <= 0:
+            raise ValueError("repetition_penalty must be greater than zero")
+        if self.repetition_context_size < 1:
+            raise ValueError("repetition_context_size must be greater than zero")
+        if self.chat_template_kwargs is not None:
+            if not isinstance(self.chat_template_kwargs, dict):
+                raise TypeError("chat_template_kwargs must be a dictionary")
+            reserved = {"add_generation_prompt", "tokenize"}
+            if reserved.intersection(self.chat_template_kwargs):
+                raise ValueError(
+                    "chat_template_kwargs cannot override add_generation_prompt or tokenize"
+                )
         if not 0 <= self.epsilon < 1:
             raise ValueError("epsilon must be in [0, 1)")
         if self.epsilon_high is not None and not 0 <= self.epsilon_high < 1:
@@ -378,7 +399,10 @@ class GRPOTrainer:
             return prompt
         if isinstance(prompt, Sequence):
             rendered = self.tokenizer.apply_chat_template(
-                prompt, add_generation_prompt=True, tokenize=False
+                prompt,
+                add_generation_prompt=True,
+                tokenize=False,
+                **(self.args.chat_template_kwargs or {}),
             )
             if isinstance(rendered, str):
                 return rendered
@@ -396,13 +420,27 @@ class GRPOTrainer:
     def _generate(
         self, prompt_tokens: list[list[int]]
     ) -> tuple[list[list[int]], list[list[mx.array]], list[bool]]:
-        sampler = make_sampler(temp=self.args.temperature, top_p=self.args.top_p)
+        sampler = make_sampler(
+            temp=self.args.temperature,
+            top_p=self.args.top_p,
+            top_k=self.args.top_k,
+            min_p=self.args.min_p,
+        )
+        logits_processors = make_logits_processors(
+            repetition_penalty=(
+                None
+                if self.args.repetition_penalty == 1
+                else self.args.repetition_penalty
+            ),
+            repetition_context_size=self.args.repetition_context_size,
+        )
         generation_batch_size = min(
             self.args.generation_batch_size or len(prompt_tokens), len(prompt_tokens)
         )
         generator = BatchGenerator(
             self.model,
             sampler=sampler,
+            logits_processors=logits_processors,
             stop_tokens=[[token] for token in self._eos_token_ids()],
             max_tokens=self.args.max_completion_length,
             completion_batch_size=generation_batch_size,
@@ -701,6 +739,11 @@ class GRPOTrainer:
         positions = mx.array(position_rows, dtype=mx.int32)
         mask = mx.array(mask_rows)
         old_logprobs = mx.stack(old_logprob_rows)
+        if self.args.repetition_penalty != 1:
+            old_logprobs = mx.stop_gradient(
+                self._selected_logprobs(self.model, tokens, positions)
+            )
+            mx.eval(old_logprobs)
         ref_logprobs = mx.zeros_like(old_logprobs)
         if self.args.beta:
             if self.ref_model is not None:

@@ -70,6 +70,21 @@ also available. Reward scaling accepts `"group"` (default), `"batch"`, or
 Set `mask_truncated_completions=True` to exclude completions that hit
 `max_completion_length`; every step reports their fraction.
 
+Sampling supports MLX-LM's `top_p`, `top_k`, `min_p`, and repetition penalty.
+Tokenizer-specific chat options can be forwarded without replacing the template:
+
+```python
+GRPOConfig(
+    top_k=40,
+    min_p=0.05,
+    repetition_penalty=1.1,
+    chat_template_kwargs={"enable_thinking": False},
+)
+```
+
+When repetition penalty is enabled, policy log probabilities are recomputed
+without the generation-only processor so the first policy ratio remains one.
+
 ## Evaluation
 
 Pass `eval_dataset` to the trainer and call `evaluate()` to score the complete

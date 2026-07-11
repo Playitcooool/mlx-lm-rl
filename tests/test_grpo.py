@@ -30,7 +30,10 @@ class _Tokenizer:
     def decode(self, tokens, skip_special_tokens=True):
         return "".join(str(token) for token in tokens if token != self.eos_token_id)
 
-    def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False):
+    def apply_chat_template(
+        self, messages, add_generation_prompt=True, tokenize=False, **kwargs
+    ):
+        self.chat_template_kwargs = kwargs
         return messages[0]["content"]
 
 
@@ -331,6 +334,72 @@ class GRPOTrainerTest(unittest.TestCase):
             ):
                 self.assertEqual(before_name, after_name)
                 self.assertTrue(bool(mx.array_equal(before_value, after_value).item()))
+
+    def test_sampling_and_chat_controls(self):
+        tokenizer = _Tokenizer()
+        trainer = GRPOTrainer(
+            _TinyLM(),
+            tokenizer,
+            lambda *_args: 0.0,
+            ["a"],
+            GRPOConfig(
+                max_steps=1,
+                num_generations=2,
+                max_completion_length=2,
+                max_seq_length=8,
+                temperature=1.2,
+                top_p=0.9,
+                top_k=4,
+                min_p=0.1,
+                repetition_penalty=1.1,
+                repetition_context_size=7,
+                chat_template_kwargs={"enable_thinking": False},
+            ),
+        )
+        prompt = [{"role": "user", "content": "a"}]
+        self.assertEqual(trainer._prompt({"prompt": prompt}), "a")
+        self.assertEqual(tokenizer.chat_template_kwargs, {"enable_thinking": False})
+
+        with (
+            patch(
+                "mlx_lm_rl.grpo.make_sampler",
+                return_value=lambda logprobs: mx.argmax(logprobs, axis=-1),
+            ) as sampler,
+            patch(
+                "mlx_lm_rl.grpo.make_logits_processors", return_value=[]
+            ) as processors,
+        ):
+            trainer._generate([[1], [1]])
+        sampler.assert_called_once_with(temp=1.2, top_p=0.9, top_k=4, min_p=0.1)
+        processors.assert_called_once_with(
+            repetition_penalty=1.1, repetition_context_size=7
+        )
+
+        generated = (
+            [[2], [4, 5]],
+            [[mx.array(-9.0)], [mx.array(-9.0), mx.array(-9.0)]],
+            [False, True],
+        )
+        selected = mx.zeros((2, 2))
+        with (
+            patch.object(trainer, "_generate", return_value=generated),
+            patch.object(trainer, "_selected_logprobs", return_value=selected),
+        ):
+            batch = trainer._prepare_rollout(["a"])
+        self.assertEqual(batch.old_logprobs.tolist(), selected.tolist())
+
+        for kwargs in (
+            {"top_k": -1},
+            {"min_p": 1.1},
+            {"repetition_penalty": 0},
+            {"repetition_context_size": 0},
+            {"chat_template_kwargs": {"tokenize": True}},
+        ):
+            with (
+                self.subTest(kwargs=kwargs),
+                self.assertRaises((ValueError, TypeError)),
+            ):
+                GRPOConfig(**kwargs)
 
     def test_reference_requires_only_lora_trainables(self):
         model = _tiny_qwen()
