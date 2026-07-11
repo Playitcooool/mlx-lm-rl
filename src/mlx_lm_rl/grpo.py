@@ -7,7 +7,7 @@ import statistics
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -59,7 +59,11 @@ class GRPOConfig:
     temperature: float = 1.0
     top_p: float = 1.0
     epsilon: float = 0.2
+    epsilon_high: float | None = None
     beta: float = 0.0
+    loss_type: Literal["grpo", "dapo", "dr_grpo"] = "dapo"
+    scale_rewards: Literal["group", "batch", "none"] | bool = "group"
+    mask_truncated_completions: bool = False
     max_grad_norm: float = 1.0
     truncate_prompts: bool = True
     shuffle: bool = True
@@ -95,8 +99,18 @@ class GRPOConfig:
             raise ValueError("top_p must be in (0, 1]")
         if not 0 <= self.epsilon < 1:
             raise ValueError("epsilon must be in [0, 1)")
+        if self.epsilon_high is not None and not 0 <= self.epsilon_high < 1:
+            raise ValueError("epsilon_high must be in [0, 1)")
         if self.beta < 0:
             raise ValueError("beta must be non-negative")
+        if self.loss_type not in ("grpo", "dapo", "dr_grpo"):
+            raise ValueError("loss_type must be 'grpo', 'dapo', or 'dr_grpo'")
+        if not isinstance(self.scale_rewards, bool) and self.scale_rewards not in (
+            "group",
+            "batch",
+            "none",
+        ):
+            raise ValueError("scale_rewards must be 'group', 'batch', 'none', or bool")
         if self.max_completion_length >= self.max_seq_length:
             raise ValueError(
                 "max_completion_length must be smaller than max_seq_length"
@@ -113,7 +127,9 @@ class _RolloutBatch:
     ref_logprobs: mx.array
     advantages: mx.array
     mask: mx.array
+    completion_counts: mx.array
     rewards: list[float]
+    truncated_fraction: float
 
 
 class GRPOTrainer:
@@ -153,7 +169,8 @@ class GRPOTrainer:
             raise ValueError("train_dataset must not be empty")
         if self.ref_model is self.model:
             raise ValueError("ref_model must be a separate frozen model")
-        if not tree_flatten(self.model.trainable_parameters()):
+        trainable_parameters = tree_flatten(self.model.trainable_parameters())
+        if not trainable_parameters:
             raise ValueError(
                 "model has no trainable parameters; enable LoRA or unfreeze layers"
             )
@@ -164,9 +181,14 @@ class GRPOTrainer:
             and hasattr(module, "lora_b")
             and hasattr(module, "scale")
         ]
-        if self.args.beta and self.ref_model is None and not self._adapter_modules:
+        adapter_only = bool(self._adapter_modules) and all(
+            name in ("lora_a", "lora_b") or name.endswith((".lora_a", ".lora_b"))
+            for name, _ in trainable_parameters
+        )
+        if self.args.beta and self.ref_model is None and not adapter_only:
             raise ValueError(
-                "ref_model is required for beta > 0 unless the policy uses LoRA"
+                "ref_model is required for beta > 0 unless every trainable "
+                "parameter belongs to LoRA"
             )
 
         mx.random.seed(self.args.seed)
@@ -193,7 +215,11 @@ class GRPOTrainer:
             adapter_state = resume_path / "adapter_config.json"
             trainer_state = resume_path / "trainer_state.json"
             weights_state = resume_path / "adapters.safetensors"
-            if not trainer_state.exists() or not weights_state.exists():
+            optimizer_state = resume_path / "optimizer.safetensors"
+            if not all(
+                path.exists()
+                for path in (trainer_state, weights_state, optimizer_state)
+            ):
                 raise FileNotFoundError(f"invalid checkpoint directory: {resume_path}")
             saved_trainer = json.loads(trainer_state.read_text(encoding="utf-8"))
             if saved_trainer.get("format_version") != 1:
@@ -239,8 +265,37 @@ class GRPOTrainer:
     def _compile_step(self) -> None:
         self._state = [self.model.state, self.optimizer.state]
 
+        @partial(mx.compile, inputs=self.model.state, outputs=self.model.state)
+        def loss_and_grad(
+            tokens,
+            positions,
+            old_logprobs,
+            ref_logprobs,
+            advantages,
+            mask,
+            completion_counts,
+        ):
+            return self._loss_and_grad(
+                self.model,
+                tokens,
+                positions,
+                old_logprobs,
+                ref_logprobs,
+                advantages,
+                mask,
+                completion_counts,
+            )
+
         @partial(mx.compile, inputs=self._state, outputs=self._state)
-        def step(tokens, positions, old_logprobs, ref_logprobs, advantages, mask):
+        def step(
+            tokens,
+            positions,
+            old_logprobs,
+            ref_logprobs,
+            advantages,
+            mask,
+            completion_counts,
+        ):
             metrics, gradients = self._loss_and_grad(
                 self.model,
                 tokens,
@@ -249,6 +304,7 @@ class GRPOTrainer:
                 ref_logprobs,
                 advantages,
                 mask,
+                completion_counts,
             )
             gradients, grad_norm = optim.clip_grad_norm(
                 gradients, self.args.max_grad_norm
@@ -265,6 +321,7 @@ class GRPOTrainer:
             return grad_norm
 
         self._step = step
+        self._compiled_loss_and_grad = loss_and_grad
         self._apply_gradients = apply_gradients
 
     def _prompt(self, example: Example) -> str:
@@ -297,7 +354,7 @@ class GRPOTrainer:
 
     def _generate(
         self, prompt_tokens: list[list[int]]
-    ) -> tuple[list[list[int]], list[list[mx.array]]]:
+    ) -> tuple[list[list[int]], list[list[mx.array]], list[bool]]:
         sampler = make_sampler(temp=self.args.temperature, top_p=self.args.top_p)
         generation_batch_size = min(
             self.args.generation_batch_size or len(prompt_tokens), len(prompt_tokens)
@@ -312,9 +369,11 @@ class GRPOTrainer:
         )
         completions = [[] for _ in prompt_tokens]
         old_logprobs = [[] for _ in prompt_tokens]
+        truncated = [False for _ in prompt_tokens]
         try:
             prefills = {}
             generation_prompts, caches, all_tokens = [], [], []
+            cache_states = []
             for prompt in prompt_tokens:
                 prefix = prompt[:-1]
                 key = tuple(prompt)
@@ -325,11 +384,13 @@ class GRPOTrainer:
                         backbone = self._backbone(self.model)
                         forward = backbone if backbone is not None else self.model
                         forward(inputs, cache=cache)
-                        mx.eval([item.state for item in cache])
+                        cache_states.extend(item.state for item in cache)
                     prefills[key] = cache
                 generation_prompts.append(prompt[-1:])
                 caches.append(prefills[key])
                 all_tokens.append(list(prefix))
+
+            mx.eval(cache_states)
 
             uids = generator.insert(
                 generation_prompts, caches=caches, all_tokens=all_tokens
@@ -361,39 +422,49 @@ class GRPOTrainer:
                     completions[index].append(response.token)
                     old_logprobs[index].append(logprob)
                     if response.finish_reason is not None:
+                        truncated[index] = response.finish_reason == "length"
                         unfinished.remove(response.uid)
         finally:
             generator.close()
-        return completions, old_logprobs
+        return completions, old_logprobs, truncated
 
     @staticmethod
     def _backbone(model: nn.Module):
-        backbone = getattr(model, "model", None)
-        args = getattr(model, "args", None)
+        projection_model = getattr(model, "language_model", model)
+        backbone = getattr(projection_model, "model", None)
+        args = getattr(projection_model, "args", None)
         if backbone is None or not hasattr(args, "tie_word_embeddings"):
             return None
         if args.tie_word_embeddings:
             return backbone if hasattr(backbone.embed_tokens, "as_linear") else None
-        return backbone if hasattr(model, "lm_head") else None
+        return backbone if hasattr(projection_model, "lm_head") else None
 
     def _selected_logprobs(
         self, model: nn.Module, tokens: mx.array, positions: mx.array
     ) -> mx.array:
         inputs = tokens[:, :-1]
         batch_indices = mx.arange(tokens.shape[0])[:, None]
-        backbone = self._backbone(model)
+        # ponytail: only Qwen3 wrappers are parity-tested; widen this fast path
+        # when mlx-lm exposes a standard completion-logits hook.
+        projection_model = getattr(model, "language_model", model)
+        backbone = (
+            self._backbone(model)
+            if type(model).__module__
+            in ("mlx_lm.models.qwen3", "mlx_lm.models.qwen3_5")
+            else None
+        )
         if backbone is None:
             logits = model(inputs)[batch_indices, positions]
         else:
             hidden = backbone(inputs)[batch_indices, positions]
-            if model.args.tie_word_embeddings:
+            if projection_model.args.tie_word_embeddings:
                 logits = backbone.embed_tokens.as_linear(hidden)
             else:
-                logits = model.lm_head(hidden)
+                logits = projection_model.lm_head(hidden)
         logits /= self.args.temperature
-        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
         targets = tokens[:, 1:][batch_indices, positions]
-        return mx.take_along_axis(logprobs, targets[..., None], axis=-1).squeeze(-1)
+        selected = mx.take_along_axis(logits, targets[..., None], axis=-1).squeeze(-1)
+        return selected - mx.logsumexp(logits, axis=-1)
 
     def _encode_prompt(self, prompt: str) -> list[int]:
         bos_token = getattr(self.tokenizer, "bos_token", None)
@@ -428,7 +499,7 @@ class GRPOTrainer:
             raise ValueError("tokenized prompts must not be empty")
 
         self.model.eval()
-        completions, completion_logprobs = self._generate(encoded_prompts)
+        completions, completion_logprobs, truncated = self._generate(encoded_prompts)
         completion_texts = [
             self.tokenizer.decode(tokens, skip_special_tokens=True)
             for tokens in completions
@@ -446,10 +517,21 @@ class GRPOTrainer:
 
         advantages = []
         group_size = self.args.num_generations
+        scale_rewards = self.args.scale_rewards
+        if scale_rewards is True:
+            scale_rewards = "group"
+        elif scale_rewards is False:
+            scale_rewards = "none"
+        batch_std = statistics.stdev(rewards)
         for start in range(0, len(rewards), group_size):
             group = rewards[start : start + group_size]
             mean = statistics.fmean(group)
-            std = math.sqrt(statistics.fmean((reward - mean) ** 2 for reward in group))
+            if scale_rewards == "none":
+                advantages.extend(reward - mean for reward in group)
+                continue
+            std = batch_std
+            if scale_rewards == "group":
+                std = statistics.stdev(group)
             advantages.extend((reward - mean) / (std + 1e-4) for reward in group)
 
         sequences = [
@@ -464,12 +546,13 @@ class GRPOTrainer:
         ]
         max_completion_length = max(map(len, completions))
         mask_rows, position_rows, old_logprob_rows = [], [], []
-        for prompt, completion, old_logprobs in zip(
-            encoded_prompts, completions, completion_logprobs
+        for prompt, completion, old_logprobs, is_truncated in zip(
+            encoded_prompts, completions, completion_logprobs, truncated
         ):
             start = len(prompt) - 1
             padding = max_completion_length - len(completion)
-            mask_rows.append([1.0] * len(completion) + [0.0] * padding)
+            active = not (self.args.mask_truncated_completions and is_truncated)
+            mask_rows.append([float(active)] * len(completion) + [0.0] * padding)
             position_rows.append(
                 list(range(start, start + len(completion))) + [0] * padding
             )
@@ -510,7 +593,9 @@ class GRPOTrainer:
             ref_logprobs=ref_logprobs,
             advantages=mx.array(advantages)[:, None],
             mask=mask,
+            completion_counts=mx.array([len(completion) for completion in completions]),
             rewards=rewards,
+            truncated_fraction=sum(truncated) / len(truncated),
         )
 
     def _loss(
@@ -522,10 +607,14 @@ class GRPOTrainer:
         ref_logprobs: mx.array,
         advantages: mx.array,
         mask: mx.array,
+        completion_counts: mx.array,
     ) -> tuple[mx.array, mx.array, mx.array]:
         logprobs = self._selected_logprobs(model, tokens, positions)
         ratio = mx.exp(logprobs - old_logprobs)
-        clipped_ratio = mx.clip(ratio, 1 - self.args.epsilon, 1 + self.args.epsilon)
+        epsilon_high = self.args.epsilon_high
+        if epsilon_high is None:
+            epsilon_high = self.args.epsilon
+        clipped_ratio = mx.clip(ratio, 1 - self.args.epsilon, 1 + epsilon_high)
         surrogate = mx.minimum(ratio * advantages, clipped_ratio * advantages)
         token_loss = -surrogate
 
@@ -535,13 +624,25 @@ class GRPOTrainer:
             kl = mx.exp(log_ratio) - log_ratio - 1
             token_loss += self.args.beta * kl
 
+        masked_loss = token_loss * mask
         token_counts = mask.sum(axis=-1)
-        loss = ((token_loss * mask).sum(axis=-1) / token_counts).mean()
-        mean_kl = ((kl * mask).sum(axis=-1) / token_counts).mean()
+        if self.args.loss_type == "grpo":
+            per_sequence = masked_loss.sum(axis=-1) / mx.maximum(token_counts, 1)
+            loss = per_sequence.mean()
+        elif self.args.loss_type == "dapo":
+            loss = masked_loss.sum() / mx.maximum(completion_counts.sum(), 1)
+        else:
+            loss = masked_loss.sum() / (
+                tokens.shape[0] * self.args.max_completion_length
+            )
+
+        active_tokens = mx.maximum(mask.sum(), 1)
+        mean_kl = (kl * mask).sum() / active_tokens
         clipped = mx.logical_or(
-            ratio < 1 - self.args.epsilon, ratio > 1 + self.args.epsilon
+            mx.logical_and(ratio < 1 - self.args.epsilon, advantages < 0),
+            mx.logical_and(ratio > 1 + epsilon_high, advantages > 0),
         )
-        clip_fraction = ((clipped * mask).sum(axis=-1) / token_counts).mean()
+        clip_fraction = (clipped * mask).sum() / active_tokens
         return loss, mean_kl, clip_fraction
 
     def _microbatch_step(
@@ -557,25 +658,37 @@ class GRPOTrainer:
             batch.ref_logprobs,
             batch.advantages,
             batch.mask,
+            batch.completion_counts,
         )
+        token_counts = batch.mask.sum(axis=-1)
+        mx.eval(token_counts, batch.completion_counts)
+        token_counts = token_counts.tolist()
+        if self.args.loss_type == "dapo":
+            loss_units = batch.completion_counts.tolist()
+        else:
+            loss_units = [1.0] * total
+        loss_unit_total = sum(loss_units)
+        token_total = sum(token_counts)
         for start in range(0, total, micro_batch_size):
             end = min(start + micro_batch_size, total)
-            weight = (end - start) / total
-            metrics, gradients = self._loss_and_grad(
-                self.model, *(array[start:end] for array in arrays)
+            loss_weight = sum(loss_units[start:end]) / loss_unit_total
+            metric_weight = sum(token_counts[start:end]) / token_total
+            metrics, gradients = self._compiled_loss_and_grad(
+                *(array[start:end] for array in arrays)
             )
             if accumulated_gradients is None:
                 accumulated_gradients = tree_map(
-                    lambda gradient: gradient * weight, gradients
+                    lambda gradient: gradient * loss_weight, gradients
                 )
             else:
                 accumulated_gradients = tree_map(
-                    lambda accumulated, gradient: accumulated + gradient * weight,
+                    lambda accumulated, gradient: accumulated + gradient * loss_weight,
                     accumulated_gradients,
                     gradients,
                 )
             mx.eval(metrics, accumulated_gradients)
             for index, metric in enumerate(metrics):
+                weight = loss_weight if index == 0 else metric_weight
                 metric_sums[index] += float(metric.item()) * weight
 
         grad_norm = self._apply_gradients(accumulated_gradients)
@@ -583,6 +696,8 @@ class GRPOTrainer:
         return (*metric_sums, float(grad_norm.item()))
 
     def _training_step(self, batch: _RolloutBatch) -> tuple[float, float, float, float]:
+        if self.args.mask_truncated_completions and batch.truncated_fraction == 1:
+            return 0.0, 0.0, 0.0, 0.0
         micro_batch_size = self.args.micro_batch_size
         if micro_batch_size is not None and micro_batch_size < batch.tokens.shape[0]:
             return self._microbatch_step(batch, micro_batch_size)
@@ -594,6 +709,7 @@ class GRPOTrainer:
             batch.ref_logprobs,
             batch.advantages,
             batch.mask,
+            batch.completion_counts,
         )
         mx.eval(self._state, loss, kl, clip_fraction, grad_norm)
         return tuple(
@@ -636,6 +752,7 @@ class GRPOTrainer:
                 "kl": statistics.fmean(kls),
                 "clip_fraction": statistics.fmean(clip_fractions),
                 "grad_norm": statistics.fmean(grad_norms),
+                "truncated_fraction": batch.truncated_fraction,
             }
             history.append(metrics)
             self.step = step
@@ -648,6 +765,7 @@ class GRPOTrainer:
                     f"Step {step}: loss {metrics['loss']:.4f}, "
                     f"reward {metrics['reward']:.4f}, kl {metrics['kl']:.4f}, "
                     f"clipped {metrics['clip_fraction']:.2%}, "
+                    f"truncated {metrics['truncated_fraction']:.2%}, "
                     f"grad norm {metrics['grad_norm']:.3f}",
                     flush=True,
                 )
@@ -724,7 +842,10 @@ class GRPOTrainer:
         path = Path(path)
         weights_path = path / "adapters.safetensors"
         state_path = path / "trainer_state.json"
-        if not weights_path.exists() or not state_path.exists():
+        optimizer_path = path / "optimizer.safetensors"
+        if not all(
+            file.exists() for file in (weights_path, state_path, optimizer_path)
+        ):
             raise FileNotFoundError(f"invalid checkpoint directory: {path}")
         state = json.loads(state_path.read_text(encoding="utf-8"))
         if state.get("format_version") != 1:
@@ -734,9 +855,7 @@ class GRPOTrainer:
                 f"checkpoint uses {state.get('optimizer')}, not {self._optimizer_name()}"
             )
         self.model.load_weights(str(weights_path), strict=False)
-        optimizer_path = path / "optimizer.safetensors"
-        if optimizer_path.exists():
-            self.optimizer.state = tree_unflatten(list(mx.load(optimizer_path).items()))
-            mx.eval(self.optimizer.state)
+        self.optimizer.state = tree_unflatten(list(mx.load(optimizer_path).items()))
+        mx.eval(self.optimizer.state)
         self.step = int(state["step"])
         self._compile_step()

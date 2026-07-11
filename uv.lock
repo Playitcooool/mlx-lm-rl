@@ -357,7 +357,6 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "mlx-lm" },
-    { name = "transformers" },
 ]
 
 [package.dev-dependencies]
@@ -366,10 +365,7 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [
-    { name = "mlx-lm", specifier = ">=0.31.3,<0.32" },
-    { name = "transformers", specifier = ">=5.0,<5.1" },
-]
+requires-dist = [{ name = "mlx-lm", specifier = ">=0.31.3,<0.32" }]
 
 [package.metadata.requires-dev]
 dev = [{ name = "ruff", specifier = ">=0.12,<1" }]

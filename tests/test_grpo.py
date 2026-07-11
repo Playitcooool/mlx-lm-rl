@@ -8,8 +8,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 from mlx.utils import tree_flatten
+from mlx_lm.models.gemma2 import Model as Gemma2Model
+from mlx_lm.models.gemma2 import ModelArgs as Gemma2ModelArgs
 from mlx_lm.models.qwen3 import Model, ModelArgs
-from mlx_lm.tuner.utils import load_adapters
+from mlx_lm.models.qwen3_5 import Model as Qwen35Model
+from mlx_lm.models.qwen3_5 import ModelArgs as Qwen35ModelArgs
+from mlx_lm.tuner.utils import linear_to_lora_layers, load_adapters
 
 from mlx_lm_rl import GRPOConfig, GRPOTrainer, LoRAConfig
 
@@ -61,11 +65,53 @@ def _tiny_qwen(tie_word_embeddings=True):
     )
 
 
+def _tiny_gemma2():
+    return Gemma2Model(
+        Gemma2ModelArgs(
+            model_type="gemma2",
+            hidden_size=16,
+            num_hidden_layers=1,
+            intermediate_size=32,
+            num_attention_heads=2,
+            head_dim=8,
+            rms_norm_eps=1e-6,
+            vocab_size=8,
+            num_key_value_heads=1,
+            final_logit_softcapping=0.5,
+        )
+    )
+
+
+def _tiny_qwen35():
+    return Qwen35Model(
+        Qwen35ModelArgs(
+            model_type="qwen3_5",
+            text_config={
+                "model_type": "qwen3_5_text",
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 8,
+                "vocab_size": 8,
+                "full_attention_interval": 1,
+                "tie_word_embeddings": True,
+            },
+        )
+    )
+
+
 class GRPOTrainerTest(unittest.TestCase):
     def test_completion_only_projection_matches_full_model(self):
-        for tied in (True, False):
-            with self.subTest(tied=tied):
-                model = _tiny_qwen(tied)
+        models = {
+            "qwen-tied": _tiny_qwen(True),
+            "qwen-untied": _tiny_qwen(False),
+            "qwen3.5-nested": _tiny_qwen35(),
+            "gemma2-softcapped": _tiny_gemma2(),
+        }
+        for name, model in models.items():
+            with self.subTest(model=name):
                 trainer = GRPOTrainer(
                     model,
                     _Tokenizer(),
@@ -87,6 +133,99 @@ class GRPOTrainerTest(unittest.TestCase):
                 ).squeeze(-1)
 
                 self.assertTrue(bool(mx.allclose(actual, expected).item()))
+
+    def test_modern_loss_normalizers(self):
+        tokens = mx.array([[1, 2, 0, 0, 0], [1, 2, 3, 4, 0]])
+        positions = mx.array([[0, 0, 0], [0, 1, 2]])
+        zeros = mx.zeros((2, 3))
+        advantages = mx.array([[1.0], [3.0]])
+        mask = mx.array([[1.0, 0.0, 0.0], [1.0, 1.0, 1.0]])
+        expected = {"grpo": -2.0, "dapo": -2.5, "dr_grpo": -1.25}
+
+        for loss_type, expected_loss in expected.items():
+            with self.subTest(loss_type=loss_type):
+                trainer = GRPOTrainer(
+                    _TinyLM(),
+                    _Tokenizer(),
+                    lambda *_args: 0.0,
+                    ["a"],
+                    GRPOConfig(
+                        max_steps=1,
+                        num_generations=2,
+                        max_completion_length=4,
+                        max_seq_length=8,
+                        loss_type=loss_type,
+                    ),
+                )
+                with patch.object(trainer, "_selected_logprobs", return_value=zeros):
+                    loss, _, _ = trainer._loss(
+                        trainer.model,
+                        tokens,
+                        positions,
+                        zeros,
+                        zeros,
+                        advantages,
+                        mask,
+                        mx.array([1.0, 3.0]),
+                    )
+                self.assertAlmostEqual(float(loss.item()), expected_loss)
+
+    def test_reward_scaling_and_truncation_mask(self):
+        trainer = GRPOTrainer(
+            _TinyLM(),
+            _Tokenizer(),
+            lambda _prompt, completion, _example: len(completion),
+            ["a"],
+            GRPOConfig(
+                max_steps=1,
+                num_generations=2,
+                max_completion_length=2,
+                max_seq_length=8,
+                scale_rewards=False,
+                mask_truncated_completions=True,
+            ),
+        )
+        generated = (
+            [[2], [4, 5]],
+            [[mx.array(-0.1)], [mx.array(-0.2), mx.array(-0.3)]],
+            [False, True],
+        )
+        with patch.object(trainer, "_generate", return_value=generated):
+            batch = trainer._prepare_rollout(["a"])
+
+        self.assertEqual(batch.mask.tolist(), [[1.0, 0.0], [0.0, 0.0]])
+        self.assertEqual(batch.completion_counts.tolist(), [1.0, 2.0])
+        self.assertEqual(batch.advantages.tolist(), [[-0.5], [0.5]])
+        self.assertEqual(batch.truncated_fraction, 0.5)
+        with patch.object(
+            trainer, "_selected_logprobs", return_value=batch.old_logprobs
+        ):
+            loss, _, _ = trainer._loss(
+                trainer.model,
+                batch.tokens,
+                batch.positions,
+                batch.old_logprobs,
+                batch.ref_logprobs,
+                batch.advantages,
+                batch.mask,
+                batch.completion_counts,
+            )
+        self.assertAlmostEqual(float(loss.item()), 1 / 6)
+
+    def test_reference_requires_only_lora_trainables(self):
+        model = _tiny_qwen()
+        model.freeze()
+        linear_to_lora_layers(model, 1, {"rank": 2, "scale": 4.0, "dropout": 0.0})
+        model.model.norm.unfreeze()
+
+        with self.assertRaisesRegex(ValueError, "every trainable parameter"):
+            GRPOTrainer(
+                model,
+                _Tokenizer(),
+                lambda *_args: 0.0,
+                ["a"],
+                GRPOConfig(max_steps=1, num_generations=2, beta=0.1),
+            )
 
     def test_one_training_step(self):
         mx.random.seed(0)
@@ -164,6 +303,18 @@ class GRPOTrainerTest(unittest.TestCase):
             self.assertEqual(len(resumed.train()), 1)
             self.assertEqual(resumed.step, 2)
 
+            (checkpoint / "optimizer.safetensors").unlink()
+            with patch(
+                "mlx_lm_rl.grpo.load", return_value=(_tiny_qwen(), _Tokenizer())
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    GRPOTrainer.from_pretrained(
+                        "test-model",
+                        reward_funcs=lambda *_args: 0.0,
+                        train_dataset=dataset,
+                        resume_from=checkpoint,
+                    )
+
     def test_microbatch_matches_full_batch_and_checkpoints(self):
         initial = _TinyLM()
         initial_weights = list(tree_flatten(initial.parameters()))
@@ -179,10 +330,22 @@ class GRPOTrainerTest(unittest.TestCase):
                 num_generations=4,
                 max_completion_length=2,
                 max_seq_length=8,
+                mask_truncated_completions=True,
             ),
             optimizer=optim.SGD(learning_rate=1e-3),
         )
-        full.train()
+        generated = (
+            [[2], [2, 3], [4], [4, 5]],
+            [
+                [mx.array(-2.0)],
+                [mx.array(-2.0), mx.array(-2.0)],
+                [mx.array(-2.0)],
+                [mx.array(-2.0), mx.array(-2.0)],
+            ],
+            [False, True, False, False],
+        )
+        with patch.object(full, "_generate", return_value=generated):
+            full.train()
 
         with tempfile.TemporaryDirectory() as directory:
             micro_model = _TinyLM().load_weights(initial_weights)
@@ -197,12 +360,14 @@ class GRPOTrainerTest(unittest.TestCase):
                     micro_batch_size=1,
                     max_completion_length=2,
                     max_seq_length=8,
+                    mask_truncated_completions=True,
                     checkpoint_every=1,
                     output_dir=directory,
                 ),
                 optimizer=optim.SGD(learning_rate=1e-3),
             )
-            micro.train()
+            with patch.object(micro, "_generate", return_value=generated):
+                micro.train()
 
             self.assertTrue(
                 (Path(directory) / "checkpoint-0000001" / "trainer_state.json").exists()

@@ -9,11 +9,11 @@ starting with a memory-efficient Group Relative Policy Optimization trainer.
 - Python 3.10+
 - `mlx-lm` 0.31.x
 
-```sh
-uv add mlx-lm-rl
-```
+The package is not published to PyPI yet. From a checkout, run:
 
-For local development, run `uv sync --dev`.
+```sh
+uv sync --dev
+```
 
 ## Quick start
 
@@ -51,15 +51,27 @@ models.
 Prompts may be strings or chat-message lists. Chat messages are rendered with
 the model tokenizer. Each reward function receives
 `(rendered_prompt, completion, dataset_example)`; multiple reward outputs are
-summed before group normalization.
+summed before the configured advantage normalization.
+
+## Objectives
+
+The default `loss_type="dapo"` uses token-level normalization to avoid the
+response-length bias of the original GRPO loss. `"grpo"` and `"dr_grpo"` are
+also available. Reward scaling accepts `"group"` (default), `"batch"`, or
+`"none"`, and `epsilon_high` enables asymmetric clipping.
+
+Set `mask_truncated_completions=True` to exclude completions that hit
+`max_completion_length`; every step reports their fraction.
 
 ## Memory and speed
 
 The trainer:
 
 - reuses each prompt's KV cache across its completion group;
-- projects vocabulary logits only at completion positions;
+- projects vocabulary logits only at completion positions for parity-tested
+  Qwen3/Qwen3.5 models, with a correctness-first fallback for custom heads;
 - compiles full-batch MLX optimizer steps;
+- compiles completion microbatch forward/backward passes;
 - disables LoRA temporarily for a reference policy without loading a second
   model when `beta > 0`;
 - supports exact gradient accumulation across completion microbatches.
@@ -101,8 +113,8 @@ can be loaded by `mlx_lm`.
 
 ## Current scope
 
-Version 0.1 provides GRPO with callable scalar rewards, LoRA or manually prepared
-models, optional reference-policy KL, deterministic shuffling, gradient clipping,
-checkpoint/resume, and bounded rollout/update memory. Distributed training,
-reward-model batching, and multimodal or tool-calling rollouts are not yet
-implemented.
+The current implementation provides GRPO/DAPO/Dr.GRPO objectives with callable
+scalar rewards, LoRA or manually prepared models, optional reference-policy KL,
+deterministic shuffling, gradient clipping, checkpoint/resume, and bounded
+rollout/update memory. Distributed training, reward-model batching, and
+multimodal or tool-calling rollouts are not yet implemented.

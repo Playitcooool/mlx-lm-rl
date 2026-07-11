@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Add DAPO and Dr.GRPO objectives, configurable reward scaling, asymmetric
+  clipping, and optional truncated-completion masking.
+- Compile microbatch gradients and preserve completion-only logits for verified
+  Qwen3/Qwen3.5 models without bypassing custom model logit transforms.
+- Reject drifting LoRA references and incomplete training checkpoints.
+
 ## 0.1.0 - 2026-07-10
 
 - Add GRPO with clipped policy updates, grouped reward normalization, and

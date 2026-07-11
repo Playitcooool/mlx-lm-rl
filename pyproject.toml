@@ -23,7 +23,6 @@ classifiers = [
 ]
 dependencies = [
     "mlx-lm>=0.31.3,<0.32",
-    "transformers>=5.0,<5.1",
 ]
 
 [dependency-groups]
