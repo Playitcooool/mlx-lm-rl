@@ -446,6 +446,15 @@ class GRPOTrainerTest(unittest.TestCase):
         self.assertTrue(math.isfinite(history[0]["loss"]))
         self.assertTrue(math.isfinite(history[0]["reward"]))
         self.assertTrue(math.isfinite(history[0]["grad_norm"]))
+        self.assertGreater(history[0]["completion_tokens"], 0)
+        self.assertGreater(history[0]["rollout_seconds"], 0)
+        self.assertGreater(history[0]["rollout_tokens_per_second"], 0)
+        self.assertGreater(history[0]["update_seconds"], 0)
+        self.assertGreaterEqual(history[0]["peak_memory_gb"], 0)
+        self.assertAlmostEqual(
+            history[0]["rollout_tokens_per_second"],
+            history[0]["completion_tokens"] / history[0]["rollout_seconds"],
+        )
         self.assertGreater(
             float(mx.max(mx.abs(model.output.weight - before)).item()), 0
         )

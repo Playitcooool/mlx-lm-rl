@@ -116,6 +116,10 @@ The trainer:
   model when `beta > 0`;
 - supports exact gradient accumulation across completion microbatches.
 
+Each history row reports completion tokens, rollout tokens/second, rollout and
+update time, total step time, and native MLX peak memory. Use those values to
+tune the two batch controls instead of guessing.
+
 Increase `batch_size * num_generations` until Metal is well utilized. If memory
 is limited, use both controls:
 

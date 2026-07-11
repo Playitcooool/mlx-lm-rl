@@ -5,6 +5,7 @@ import json
 import math
 import random
 import statistics
+import time
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -161,6 +162,7 @@ class _RolloutBatch:
     rewards: list[float]
     reward_metrics: dict[str, float]
     truncated_fraction: float
+    rollout_seconds: float
 
 
 class GRPOTrainer:
@@ -680,7 +682,9 @@ class GRPOTrainer:
             raise ValueError("tokenized prompts must not be empty")
 
         self.model.eval()
+        rollout_start = time.perf_counter()
         completions, completion_logprobs, truncated = self._generate(encoded_prompts)
+        rollout_seconds = time.perf_counter() - rollout_start
         completion_texts = [
             self.tokenizer.decode(tokens, skip_special_tokens=True)
             for tokens in completions
@@ -776,6 +780,7 @@ class GRPOTrainer:
             rewards=rewards,
             reward_metrics=reward_metrics,
             truncated_fraction=sum(truncated) / len(truncated),
+            rollout_seconds=rollout_seconds,
         )
 
     def _loss(
@@ -965,6 +970,8 @@ class GRPOTrainer:
     def train(self) -> list[dict[str, float | int]]:
         history = []
         for step in range(self.step + 1, self.args.max_steps + 1):
+            step_start = time.perf_counter()
+            mx.reset_peak_memory()
             mx.random.seed((self.args.seed + step - 1) % (2**32))
             start = (step - 1) * self.args.batch_size
             examples = [
@@ -974,12 +981,15 @@ class GRPOTrainer:
             batch = self._prepare_rollout(examples)
 
             losses, kls, clip_fractions, grad_norms = [], [], [], []
+            update_start = time.perf_counter()
             for _ in range(self.args.num_iterations):
                 loss, kl, clip_fraction, grad_norm = self._training_step(batch)
                 losses.append(loss)
                 kls.append(kl)
                 clip_fractions.append(clip_fraction)
                 grad_norms.append(grad_norm)
+            update_seconds = time.perf_counter() - update_start
+            completion_tokens = int(batch.completion_counts.sum().item())
 
             metrics = {
                 "step": step,
@@ -989,6 +999,14 @@ class GRPOTrainer:
                 "clip_fraction": statistics.fmean(clip_fractions),
                 "grad_norm": statistics.fmean(grad_norms),
                 "truncated_fraction": batch.truncated_fraction,
+                "completion_tokens": completion_tokens,
+                "rollout_seconds": batch.rollout_seconds,
+                "rollout_tokens_per_second": (
+                    completion_tokens / batch.rollout_seconds
+                ),
+                "update_seconds": update_seconds,
+                "step_seconds": time.perf_counter() - step_start,
+                "peak_memory_gb": mx.get_peak_memory() / 1e9,
                 **batch.reward_metrics,
             }
             history.append(metrics)
@@ -1004,6 +1022,8 @@ class GRPOTrainer:
                     f"kl {metrics['kl']:.4f}, "
                     f"clipped {metrics['clip_fraction']:.2%}, "
                     f"truncated {metrics['truncated_fraction']:.2%}, "
+                    f"rollout {metrics['rollout_tokens_per_second']:.1f} tok/s, "
+                    f"peak {metrics['peak_memory_gb']:.2f} GB, "
                     f"grad norm {metrics['grad_norm']:.3f}",
                     flush=True,
                 )

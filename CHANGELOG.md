@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report rollout/update/step timing, completion throughput, and native MLX peak
+  memory for every training step.
 - Expose MLX-LM top-k, min-p, repetition-penalty, and chat-template controls
   while preserving policy-consistent training log probabilities.
 - Add deterministic full-dataset reward evaluation without changing training
