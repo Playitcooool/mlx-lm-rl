@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add repeat-safe native MLX gradient checkpointing across model layer types.
 - Run optimizer forwards in training mode while disabling dropout, enabling
   differentiable Qwen3.5 linear-attention updates without policy drift.
 - Report rollout/update/step timing, completion throughput, and native MLX peak

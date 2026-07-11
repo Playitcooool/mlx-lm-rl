@@ -19,6 +19,7 @@ from mlx_lm import load
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.cache import make_prompt_cache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
+from mlx_lm.tuner.trainer import grad_checkpoint
 from mlx_lm.tuner.utils import linear_to_lora_layers
 
 RewardFunction = Callable[..., Any]
@@ -72,6 +73,7 @@ class GRPOConfig:
     scale_rewards: Literal["group", "batch", "none"] | bool = "group"
     mask_truncated_completions: bool = False
     reward_weights: Sequence[float] | None = None
+    gradient_checkpointing: bool = False
     max_grad_norm: float = 1.0
     truncate_prompts: bool = True
     shuffle: bool = True
@@ -255,6 +257,17 @@ class GRPOTrainer:
         for _, module in self.model.named_modules():
             if isinstance(module, (nn.Dropout, nn.Dropout2d, nn.Dropout3d)):
                 module._p_1 = 1
+        if self.args.gradient_checkpointing:
+            layers = getattr(self.model, "layers", None)
+            if not layers:
+                raise ValueError("gradient checkpointing requires model.layers")
+            # ponytail: MLX checkpointing patches layer classes process-wide;
+            # use one checkpointing policy per process until MLX supports instances.
+            for layer in layers:
+                layer_type = type(layer)
+                if not getattr(layer_type, "_mlx_lm_rl_checkpointed", False):
+                    grad_checkpoint(layer)
+                    layer_type._mlx_lm_rl_checkpointed = True
         mx.random.seed(self.args.seed)
         self._loss_and_grad = nn.value_and_grad(self.model, self._loss)
         self._compile_step()

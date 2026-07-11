@@ -129,8 +129,13 @@ GRPOConfig(
     num_generations=8,
     generation_batch_size=4,  # rollout concurrency
     micro_batch_size=2,       # update concurrency
+    gradient_checkpointing=True,
 )
 ```
+
+Gradient checkpointing uses native MLX recomputation across every model layer
+type. As in `mlx-lm`, it patches layer classes process-wide, so use one
+checkpointing policy per model architecture in a training process.
 
 Long prompts are left-truncated while preserving a BOS token when possible.
 Set `truncate_prompts=False` to reject them instead.

@@ -51,6 +51,32 @@ class _TinyLM(nn.Module):
         return []
 
 
+class _CheckpointBlock(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(4, 4)
+
+    def __call__(self, values, cache=None):
+        return mx.tanh(self.proj(values))
+
+
+class _CheckpointLM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embedding = nn.Embedding(8, 4)
+        self.layers = [_CheckpointBlock()]
+        self.output = nn.Linear(4, 8)
+
+    def __call__(self, tokens, cache=None):
+        values = self.embedding(tokens)
+        for layer in self.layers:
+            values = layer(values)
+        return self.output(values)
+
+    def make_cache(self):
+        return []
+
+
 def _tiny_qwen(tie_word_embeddings=True):
     return Model(
         ModelArgs(
@@ -432,6 +458,68 @@ class GRPOTrainerTest(unittest.TestCase):
                 self.assertRaises((ValueError, TypeError)),
             ):
                 GRPOConfig(**kwargs)
+
+    def test_gradient_checkpointing_matches_regular_update(self):
+        initial_weights = list(tree_flatten(_CheckpointLM().parameters()))
+        generated = (
+            [[2], [2, 3], [4], [4, 5]],
+            [
+                [mx.array(-2.0)],
+                [mx.array(-2.0), mx.array(-2.0)],
+                [mx.array(-2.0)],
+                [mx.array(-2.0), mx.array(-2.0)],
+            ],
+            [False] * 4,
+        )
+
+        def make_trainer(checkpointing):
+            return GRPOTrainer(
+                _CheckpointLM().load_weights(initial_weights),
+                _Tokenizer(),
+                lambda _prompt, completion, _example: sum(map(int, completion)),
+                ["a"],
+                GRPOConfig(
+                    max_steps=1,
+                    num_generations=4,
+                    max_completion_length=2,
+                    max_seq_length=8,
+                    gradient_checkpointing=checkpointing,
+                ),
+                optimizer=optim.SGD(learning_rate=1e-3),
+            )
+
+        regular = make_trainer(False)
+        with patch.object(regular, "_generate", return_value=generated):
+            regular.train()
+
+        checkpointed = make_trainer(True)
+        checkpointed_call = _CheckpointBlock.__call__
+        with patch.object(checkpointed, "_generate", return_value=generated):
+            checkpointed.train()
+
+        for (regular_name, regular_weight), (checkpoint_name, checkpoint_weight) in zip(
+            tree_flatten(regular.model.parameters()),
+            tree_flatten(checkpointed.model.parameters()),
+        ):
+            self.assertEqual(regular_name, checkpoint_name)
+            self.assertTrue(
+                bool(mx.allclose(regular_weight, checkpoint_weight, atol=1e-6).item())
+            )
+
+        make_trainer(True)
+        self.assertIs(_CheckpointBlock.__call__, checkpointed_call)
+        with self.assertRaisesRegex(ValueError, "model.layers"):
+            GRPOTrainer(
+                _TinyLM(),
+                _Tokenizer(),
+                lambda *_args: 0.0,
+                ["a"],
+                GRPOConfig(
+                    max_steps=1,
+                    num_generations=2,
+                    gradient_checkpointing=True,
+                ),
+            )
 
     def test_reference_requires_only_lora_trainables(self):
         model = _tiny_qwen()
