@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Run optimizer forwards in training mode while disabling dropout, enabling
+  differentiable Qwen3.5 linear-attention updates without policy drift.
 - Report rollout/update/step timing, completion throughput, and native MLX peak
   memory for every training step.
 - Expose MLX-LM top-k, min-p, repetition-penalty, and chat-template controls

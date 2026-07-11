@@ -41,10 +41,11 @@ class _TinyLM(nn.Module):
     def __init__(self):
         super().__init__()
         self.embedding = nn.Embedding(8, 4)
+        self.dropout = nn.Dropout(0.25)
         self.output = nn.Linear(4, 8)
 
     def __call__(self, tokens, cache=None):
-        return self.output(self.embedding(tokens))
+        return self.output(self.dropout(self.embedding(tokens)))
 
     def make_cache(self):
         return []
@@ -86,7 +87,7 @@ def _tiny_gemma2():
     )
 
 
-def _tiny_qwen35():
+def _tiny_qwen35(linear_attention=False):
     return Qwen35Model(
         Qwen35ModelArgs(
             model_type="qwen3_5",
@@ -94,13 +95,18 @@ def _tiny_qwen35():
                 "model_type": "qwen3_5_text",
                 "hidden_size": 16,
                 "intermediate_size": 32,
-                "num_hidden_layers": 1,
+                "num_hidden_layers": 2 if linear_attention else 1,
                 "num_attention_heads": 2,
                 "num_key_value_heads": 1,
                 "head_dim": 8,
                 "vocab_size": 8,
-                "full_attention_interval": 1,
+                "full_attention_interval": 2 if linear_attention else 1,
                 "tie_word_embeddings": True,
+                "linear_num_value_heads": 2,
+                "linear_num_key_heads": 1,
+                "linear_key_head_dim": 8,
+                "linear_value_head_dim": 8,
+                "linear_conv_kernel_dim": 2,
             },
         )
     )
@@ -137,6 +143,32 @@ class GRPOTrainerTest(unittest.TestCase):
                 ).squeeze(-1)
 
                 self.assertTrue(bool(mx.allclose(actual, expected).item()))
+
+    def test_qwen35_linear_attention_uses_differentiable_training_path(self):
+        model = _tiny_qwen35(linear_attention=True)
+        trainer = GRPOTrainer(
+            model,
+            _Tokenizer(),
+            lambda _prompt, completion, _example: sum(map(int, completion)),
+            ["a"],
+            GRPOConfig(
+                max_steps=1,
+                num_generations=2,
+                max_completion_length=2,
+                max_seq_length=8,
+            ),
+        )
+        generated = (
+            [[2], [4, 5]],
+            [[mx.array(-2.0)], [mx.array(-2.0), mx.array(-2.0)]],
+            [False, True],
+        )
+        with patch.object(trainer, "_generate", return_value=generated):
+            metrics = trainer.train()[0]
+
+        self.assertTrue(math.isfinite(metrics["grad_norm"]))
+        self.assertGreater(metrics["grad_norm"], 0)
+        self.assertFalse(model.training)
 
     def test_modern_loss_normalizers(self):
         tokens = mx.array([[1, 2, 0, 0, 0], [1, 2, 3, 4, 0]])
@@ -443,6 +475,7 @@ class GRPOTrainerTest(unittest.TestCase):
         history = trainer.train()
 
         self.assertEqual(len(history), 1)
+        self.assertEqual(model.dropout._p_1, 1)
         self.assertTrue(math.isfinite(history[0]["loss"]))
         self.assertTrue(math.isfinite(history[0]["reward"]))
         self.assertTrue(math.isfinite(history[0]["grad_norm"]))

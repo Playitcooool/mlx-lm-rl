@@ -252,7 +252,9 @@ class GRPOTrainer:
                 "ref_model is required for beta > 0 unless every trainable "
                 "parameter belongs to LoRA"
             )
-
+        for _, module in self.model.named_modules():
+            if isinstance(module, (nn.Dropout, nn.Dropout2d, nn.Dropout3d)):
+                module._p_1 = 1
         mx.random.seed(self.args.seed)
         self._loss_and_grad = nn.value_and_grad(self.model, self._loss)
         self._compile_step()
@@ -883,23 +885,30 @@ class GRPOTrainer:
     def _training_step(self, batch: _RolloutBatch) -> tuple[float, float, float, float]:
         if self.args.mask_truncated_completions and batch.truncated_fraction == 1:
             return 0.0, 0.0, 0.0, 0.0
-        micro_batch_size = self.args.micro_batch_size
-        if micro_batch_size is not None and micro_batch_size < batch.tokens.shape[0]:
-            return self._microbatch_step(batch, micro_batch_size)
+        self.model.train()
+        try:
+            micro_batch_size = self.args.micro_batch_size
+            if (
+                micro_batch_size is not None
+                and micro_batch_size < batch.tokens.shape[0]
+            ):
+                return self._microbatch_step(batch, micro_batch_size)
 
-        loss, kl, clip_fraction, grad_norm = self._step(
-            batch.tokens,
-            batch.positions,
-            batch.old_logprobs,
-            batch.ref_logprobs,
-            batch.advantages,
-            batch.mask,
-            batch.completion_counts,
-        )
-        mx.eval(self._state, loss, kl, clip_fraction, grad_norm)
-        return tuple(
-            float(value.item()) for value in (loss, kl, clip_fraction, grad_norm)
-        )
+            loss, kl, clip_fraction, grad_norm = self._step(
+                batch.tokens,
+                batch.positions,
+                batch.old_logprobs,
+                batch.ref_logprobs,
+                batch.advantages,
+                batch.mask,
+                batch.completion_counts,
+            )
+            mx.eval(self._state, loss, kl, clip_fraction, grad_norm)
+            return tuple(
+                float(value.item()) for value in (loss, kl, clip_fraction, grad_norm)
+            )
+        finally:
+            self.model.eval()
 
     def _dataset_example(self, position: int) -> Example:
         size = len(self.train_dataset)

@@ -44,9 +44,10 @@ trainer.save_adapter("adapters")
 
 `from_pretrained` loads the model, freezes it, and applies LoRA. Pass a
 `LoRAConfig` to change the number of adapted layers, rank, or scale. Dropout is
-kept at zero so rollout and update policy probabilities remain consistent.
-The lower-level constructor remains available for already-loaded or full-tuning
-models.
+disabled so rollout and update policy probabilities remain consistent. Rollouts
+run in evaluation mode; optimizer forwards switch to training mode so hybrid
+models such as Qwen3.5 select their differentiable MLX kernels. The lower-level
+constructor remains available for already-loaded or full-tuning models.
 
 Prompts may be strings or chat-message lists. Chat messages are rendered with
 the model tokenizer. A reward function whose signature contains `completions`
