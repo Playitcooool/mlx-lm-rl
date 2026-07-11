@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import random
@@ -19,7 +20,7 @@ from mlx_lm.models.cache import make_prompt_cache
 from mlx_lm.sample_utils import make_sampler
 from mlx_lm.tuner.utils import linear_to_lora_layers
 
-RewardFunction = Callable[[str, str, Any], float]
+RewardFunction = Callable[..., Any]
 Example = str | Mapping[str, Any]
 
 
@@ -64,6 +65,7 @@ class GRPOConfig:
     loss_type: Literal["grpo", "dapo", "dr_grpo"] = "dapo"
     scale_rewards: Literal["group", "batch", "none"] | bool = "group"
     mask_truncated_completions: bool = False
+    reward_weights: Sequence[float] | None = None
     max_grad_norm: float = 1.0
     truncate_prompts: bool = True
     shuffle: bool = True
@@ -117,6 +119,13 @@ class GRPOConfig:
             )
         if not isinstance(self.seed, int):
             raise TypeError("seed must be an integer")
+        if isinstance(self.reward_weights, (str, bytes)):
+            raise TypeError("reward_weights must be a sequence of numbers")
+        if self.reward_weights is not None:
+            if not self.reward_weights:
+                raise ValueError("reward_weights must not be empty")
+            if not all(math.isfinite(float(weight)) for weight in self.reward_weights):
+                raise ValueError("reward_weights must contain finite numbers")
 
 
 @dataclass
@@ -129,6 +138,7 @@ class _RolloutBatch:
     mask: mx.array
     completion_counts: mx.array
     rewards: list[float]
+    reward_metrics: dict[str, float]
     truncated_fraction: float
 
 
@@ -165,6 +175,31 @@ class GRPOTrainer:
 
         if not self.reward_funcs:
             raise ValueError("reward_funcs must contain at least one function")
+        if not all(callable(function) for function in self.reward_funcs):
+            raise TypeError("every reward function must be callable")
+        weights = self.args.reward_weights
+        if weights is not None and len(weights) != len(self.reward_funcs):
+            raise ValueError("reward_weights must match the number of reward functions")
+        self.reward_weights = (
+            [1.0] * len(self.reward_funcs)
+            if weights is None
+            else [float(weight) for weight in weights]
+        )
+        self._batched_rewards = []
+        self._reward_names = []
+        name_counts: dict[str, int] = {}
+        for function in self.reward_funcs:
+            try:
+                batched = "completions" in inspect.signature(function).parameters
+            except (TypeError, ValueError):
+                batched = False
+            self._batched_rewards.append(batched)
+            base_name = getattr(function, "__name__", type(function).__name__)
+            name_counts[base_name] = name_counts.get(base_name, 0) + 1
+            suffix = name_counts[base_name]
+            self._reward_names.append(
+                base_name if suffix == 1 else f"{base_name}_{suffix}"
+            )
         if len(self.train_dataset) == 0:
             raise ValueError("train_dataset must not be empty")
         if self.ref_model is self.model:
@@ -484,6 +519,108 @@ class GRPOTrainer:
             return [tokens[0], *tokens[-(max_length - 1) :]]
         return tokens[-max_length:]
 
+    def _score_rewards(
+        self,
+        prompts: list[str],
+        completion_texts: list[str],
+        completions: list[list[int]],
+        examples: list[Example],
+    ) -> tuple[list[float], dict[str, float]]:
+        reserved = {"prompt", "prompts", "completions", "completion_ids"}
+        keys = sorted(
+            {
+                key
+                for example in examples
+                if isinstance(example, Mapping)
+                for key in example
+                if key not in reserved
+            }
+        )
+        columns = {
+            key: [
+                example.get(key) if isinstance(example, Mapping) else None
+                for example in examples
+            ]
+            for key in keys
+        }
+        reward_values: list[list[float | None]] = []
+        for function, batched in zip(self.reward_funcs, self._batched_rewards):
+            if batched:
+                values = function(
+                    prompts=prompts,
+                    completions=completion_texts,
+                    completion_ids=completions,
+                    **columns,
+                )
+                if hasattr(values, "tolist"):
+                    values = values.tolist()
+                if isinstance(values, (str, bytes)):
+                    raise TypeError(
+                        "batched reward functions must return one value per completion"
+                    )
+                try:
+                    values = list(values)
+                except TypeError as error:
+                    raise TypeError(
+                        "batched reward functions must return one value per completion"
+                    ) from error
+            else:
+                values = [
+                    function(prompt, completion, example)
+                    for prompt, completion, example in zip(
+                        prompts, completion_texts, examples
+                    )
+                ]
+            if len(values) != len(completion_texts):
+                raise ValueError(
+                    "batched reward functions must return one value per completion"
+                )
+            normalized = []
+            for value in values:
+                if value is None:
+                    normalized.append(None)
+                    continue
+                value = float(value)
+                if not math.isfinite(value):
+                    raise ValueError(
+                        "reward functions must return finite numbers or None"
+                    )
+                normalized.append(value)
+            reward_values.append(normalized)
+
+        rewards = []
+        for index, values in enumerate(zip(*reward_values)):
+            applicable = [
+                weight * value
+                for weight, value in zip(self.reward_weights, values)
+                if value is not None
+            ]
+            if not applicable:
+                raise ValueError(
+                    f"all reward functions returned None for completion {index}"
+                )
+            rewards.append(sum(applicable))
+
+        metrics = {}
+        for name, values in zip(self._reward_names, reward_values):
+            applicable = [value for value in values if value is not None]
+            if applicable:
+                metrics[f"reward/{name}/mean"] = statistics.fmean(applicable)
+                metrics[f"reward/{name}/std"] = (
+                    statistics.stdev(applicable) if len(applicable) > 1 else 0.0
+                )
+            else:
+                metrics[f"reward/{name}/mean"] = math.nan
+                metrics[f"reward/{name}/std"] = math.nan
+        metrics["reward_std"] = statistics.stdev(rewards)
+        group_size = self.args.num_generations
+        metrics["frac_reward_zero_std"] = statistics.fmean(
+            statistics.stdev(rewards[start : start + group_size]) == 0
+            for start in range(0, len(rewards), group_size)
+        )
+        metrics["completion_length"] = statistics.fmean(map(len, completions))
+        return rewards, metrics
+
     def _prepare_rollout(self, examples: Sequence[Example]) -> _RolloutBatch:
         prompts: list[str] = []
         encoded_prompts: list[list[int]] = []
@@ -504,16 +641,9 @@ class GRPOTrainer:
             self.tokenizer.decode(tokens, skip_special_tokens=True)
             for tokens in completions
         ]
-        rewards = []
-        for prompt, completion, example in zip(
-            prompts, completion_texts, repeated_examples
-        ):
-            reward = sum(
-                float(fn(prompt, completion, example)) for fn in self.reward_funcs
-            )
-            if not math.isfinite(reward):
-                raise ValueError("reward functions must return finite numbers")
-            rewards.append(reward)
+        rewards, reward_metrics = self._score_rewards(
+            prompts, completion_texts, completions, repeated_examples
+        )
 
         advantages = []
         group_size = self.args.num_generations
@@ -595,6 +725,7 @@ class GRPOTrainer:
             mask=mask,
             completion_counts=mx.array([len(completion) for completion in completions]),
             rewards=rewards,
+            reward_metrics=reward_metrics,
             truncated_fraction=sum(truncated) / len(truncated),
         )
 
@@ -753,6 +884,7 @@ class GRPOTrainer:
                 "clip_fraction": statistics.fmean(clip_fractions),
                 "grad_norm": statistics.fmean(grad_norms),
                 "truncated_fraction": batch.truncated_fraction,
+                **batch.reward_metrics,
             }
             history.append(metrics)
             self.step = step
@@ -763,7 +895,8 @@ class GRPOTrainer:
             if step % self.args.report_every == 0 or step == self.args.max_steps:
                 print(
                     f"Step {step}: loss {metrics['loss']:.4f}, "
-                    f"reward {metrics['reward']:.4f}, kl {metrics['kl']:.4f}, "
+                    f"reward {metrics['reward']:.4f} ± {metrics['reward_std']:.4f}, "
+                    f"kl {metrics['kl']:.4f}, "
                     f"clipped {metrics['clip_fraction']:.2%}, "
                     f"truncated {metrics['truncated_fraction']:.2%}, "
                     f"grad norm {metrics['grad_norm']:.3f}",

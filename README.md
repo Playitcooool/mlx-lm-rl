@@ -28,8 +28,8 @@ dataset = [
 ]
 
 
-def exact_answer_reward(prompt, completion, example):
-    return float(example["answer"] in completion)
+def exact_answer_reward(completions, answer, **_):
+    return [float(expected in completion) for completion, expected in zip(completions, answer)]
 
 
 trainer = GRPOTrainer.from_pretrained(
@@ -49,9 +49,16 @@ The lower-level constructor remains available for already-loaded or full-tuning
 models.
 
 Prompts may be strings or chat-message lists. Chat messages are rendered with
-the model tokenizer. Each reward function receives
-`(rendered_prompt, completion, dataset_example)`; multiple reward outputs are
-summed before the configured advantage normalization.
+the model tokenizer. A reward function whose signature contains `completions`
+is called once per rollout batch with `prompts`, `completions`, `completion_ids`,
+and every extra dataset column. It returns one `float | None` per completion and
+may return an MLX array. The legacy scalar
+`(rendered_prompt, completion, dataset_example)` form remains supported.
+
+Multiple reward outputs are summed before advantage normalization. Set
+`reward_weights` to change their relative contribution; `None` marks a reward
+as not applicable to that completion. History includes each reward's mean/std,
+aggregate reward std, zero-variance group fraction, and completion length.
 
 ## Objectives
 
@@ -113,8 +120,9 @@ can be loaded by `mlx_lm`.
 
 ## Current scope
 
-The current implementation provides GRPO/DAPO/Dr.GRPO objectives with callable
-scalar rewards, LoRA or manually prepared models, optional reference-policy KL,
-deterministic shuffling, gradient clipping, checkpoint/resume, and bounded
-rollout/update memory. Distributed training, reward-model batching, and
-multimodal or tool-calling rollouts are not yet implemented.
+The current implementation provides GRPO/DAPO/Dr.GRPO objectives with scalar or
+batched callable rewards, LoRA or manually prepared models, optional
+reference-policy KL, deterministic shuffling, gradient clipping,
+checkpoint/resume, and bounded rollout/update memory. Distributed training,
+automatic reward-model loading, and multimodal or tool-calling rollouts are not
+yet implemented.

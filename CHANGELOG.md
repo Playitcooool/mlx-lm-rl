@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add TRL-style batched rewards with dataset columns, MLX-array results,
+  per-function weights, optional `None` values, and reward diagnostics.
 - Add DAPO and Dr.GRPO objectives, configurable reward scaling, asymmetric
   clipping, and optional truncated-completion masking.
 - Compile microbatch gradients and preserve completion-only logits for verified

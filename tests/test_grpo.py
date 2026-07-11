@@ -212,6 +212,68 @@ class GRPOTrainerTest(unittest.TestCase):
             )
         self.assertAlmostEqual(float(loss.item()), 1 / 6)
 
+    def test_batched_rewards_weights_none_and_metrics(self):
+        calls = []
+
+        def batched_reward(completions, completion_ids, prompts, answer):
+            calls.append((completions, completion_ids, prompts, answer))
+            return mx.array([1.0, 2.0])
+
+        def optional_reward(completions, **_):
+            return [None, 1.0]
+
+        def length_reward(_prompt, completion, _example):
+            return len(completion)
+
+        example = {"prompt": "a", "answer": "2"}
+        trainer = GRPOTrainer(
+            _TinyLM(),
+            _Tokenizer(),
+            [batched_reward, optional_reward, length_reward],
+            [example],
+            GRPOConfig(
+                max_steps=1,
+                num_generations=2,
+                max_completion_length=2,
+                max_seq_length=8,
+                scale_rewards=False,
+                reward_weights=[2.0, 1.0, 0.5],
+            ),
+        )
+        generated = (
+            [[2], [4, 5]],
+            [[mx.array(-0.1)], [mx.array(-0.2), mx.array(-0.3)]],
+            [False, True],
+        )
+        with patch.object(trainer, "_generate", return_value=generated):
+            batch = trainer._prepare_rollout([example])
+
+        self.assertEqual(calls, [(["2", "45"], [[2], [4, 5]], ["a", "a"], ["2", "2"])])
+        self.assertEqual(batch.rewards, [2.5, 6.0])
+        self.assertEqual(batch.advantages.tolist(), [[-1.75], [1.75]])
+        self.assertEqual(batch.reward_metrics["reward/batched_reward/mean"], 1.5)
+        self.assertAlmostEqual(
+            batch.reward_metrics["reward/batched_reward/std"], math.sqrt(0.5)
+        )
+        self.assertEqual(batch.reward_metrics["reward/optional_reward/mean"], 1.0)
+        self.assertEqual(batch.reward_metrics["reward/optional_reward/std"], 0.0)
+        self.assertEqual(batch.reward_metrics["reward/length_reward/mean"], 1.5)
+        self.assertAlmostEqual(
+            batch.reward_metrics["reward/length_reward/std"], math.sqrt(0.5)
+        )
+        self.assertAlmostEqual(batch.reward_metrics["reward_std"], math.sqrt(6.125))
+        self.assertEqual(batch.reward_metrics["frac_reward_zero_std"], 0.0)
+        self.assertEqual(batch.reward_metrics["completion_length"], 1.5)
+
+        with self.assertRaisesRegex(ValueError, "match the number"):
+            GRPOTrainer(
+                _TinyLM(),
+                _Tokenizer(),
+                [batched_reward, optional_reward, length_reward],
+                [example],
+                GRPOConfig(max_steps=1, num_generations=2, reward_weights=[1.0]),
+            )
+
     def test_reference_requires_only_lora_trainables(self):
         model = _tiny_qwen()
         model.freeze()
