@@ -1,5 +1,8 @@
 # mlx-lm-rl
 
+[![CI](https://github.com/Playitcooool/mlx-lm-rl/actions/workflows/ci.yml/badge.svg)](https://github.com/Playitcooool/mlx-lm-rl/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Reinforcement learning for [`mlx-lm`](https://github.com/ml-explore/mlx-lm),
 starting with a memory-efficient Group Relative Policy Optimization trainer.
 

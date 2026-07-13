@@ -25,6 +25,11 @@ dependencies = [
     "mlx-lm>=0.31.3,<0.32",
 ]
 
+[project.urls]
+Source = "https://github.com/Playitcooool/mlx-lm-rl"
+Issues = "https://github.com/Playitcooool/mlx-lm-rl/issues"
+Changelog = "https://github.com/Playitcooool/mlx-lm-rl/blob/master/CHANGELOG.md"
+
 [dependency-groups]
 dev = ["ruff>=0.12,<1"]
 
