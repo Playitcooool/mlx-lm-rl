@@ -1,7 +1,7 @@
 # mlx-lm-rl
 
 [![CI](https://github.com/Playitcooool/mlx-lm-rl/actions/workflows/ci.yml/badge.svg)](https://github.com/Playitcooool/mlx-lm-rl/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/Playitcooool/mlx-lm-rl/blob/master/LICENSE)
 
 Reinforcement learning for [`mlx-lm`](https://github.com/ml-explore/mlx-lm),
 starting with a memory-efficient Group Relative Policy Optimization trainer.
@@ -172,3 +172,8 @@ reference-policy KL, deterministic shuffling, gradient clipping,
 checkpoint/resume, and bounded rollout/update memory. Distributed training,
 automatic reward-model loading, and multimodal or tool-calling rollouts are not
 yet implemented.
+
+## Contributing
+
+See the [contribution guide](https://github.com/Playitcooool/mlx-lm-rl/blob/master/CONTRIBUTING.md)
+for the development workflow and required checks.
