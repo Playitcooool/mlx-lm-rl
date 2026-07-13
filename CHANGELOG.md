@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject invalid integral controls and non-finite configuration values before
+  they can corrupt a training run.
 - Add repeat-safe native MLX gradient checkpointing across model layer types.
 - Run optimizer forwards in training mode while disabling dropout, enabling
   differentiable Qwen3.5 linear-attention updates without policy drift.

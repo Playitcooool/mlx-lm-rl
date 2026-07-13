@@ -34,6 +34,14 @@ class LoRAConfig:
     dropout: float = 0.0
 
     def __post_init__(self) -> None:
+        for name, value in {"num_layers": self.num_layers, "rank": self.rank}.items():
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f"{name} must be an integer")
+        for name, value in {"scale": self.scale, "dropout": self.dropout}.items():
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise TypeError(f"{name} must be a number")
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
         if self.num_layers < 1:
             raise ValueError("num_layers must be greater than zero")
         if self.rank < 1:
@@ -83,6 +91,43 @@ class GRPOConfig:
     report_every: int = 1
 
     def __post_init__(self) -> None:
+        integers = {
+            "max_steps": self.max_steps,
+            "batch_size": self.batch_size,
+            "num_generations": self.num_generations,
+            "generation_batch_size": self.generation_batch_size,
+            "micro_batch_size": self.micro_batch_size,
+            "num_iterations": self.num_iterations,
+            "max_completion_length": self.max_completion_length,
+            "max_seq_length": self.max_seq_length,
+            "top_k": self.top_k,
+            "repetition_context_size": self.repetition_context_size,
+            "seed": self.seed,
+            "checkpoint_every": self.checkpoint_every,
+            "report_every": self.report_every,
+        }
+        for name, value in integers.items():
+            if value is not None and (
+                not isinstance(value, int) or isinstance(value, bool)
+            ):
+                raise TypeError(f"{name} must be an integer")
+        for name, value in {
+            "learning_rate": self.learning_rate,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "min_p": self.min_p,
+            "repetition_penalty": self.repetition_penalty,
+            "epsilon": self.epsilon,
+            "epsilon_high": self.epsilon_high,
+            "beta": self.beta,
+            "max_grad_norm": self.max_grad_norm,
+        }.items():
+            if value is None:
+                continue
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                raise TypeError(f"{name} must be a number")
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
         positive = {
             "max_steps": self.max_steps,
             "batch_size": self.batch_size,
@@ -141,8 +186,6 @@ class GRPOConfig:
             raise ValueError(
                 "max_completion_length must be smaller than max_seq_length"
             )
-        if not isinstance(self.seed, int):
-            raise TypeError("seed must be an integer")
         if isinstance(self.reward_weights, (str, bytes)):
             raise TypeError("reward_weights must be a sequence of numbers")
         if self.reward_weights is not None:

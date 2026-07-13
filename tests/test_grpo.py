@@ -139,6 +139,30 @@ def _tiny_qwen35(linear_attention=False):
 
 
 class GRPOTrainerTest(unittest.TestCase):
+    def test_config_rejects_invalid_numeric_values(self):
+        for kwargs in (
+            {"max_steps": 1.5},
+            {"batch_size": True},
+            {"temperature": math.nan},
+            {"learning_rate": math.inf},
+            {"beta": math.nan},
+            {"max_grad_norm": math.inf},
+        ):
+            with (
+                self.subTest(config=kwargs),
+                self.assertRaises((TypeError, ValueError)),
+            ):
+                GRPOConfig(**kwargs)
+
+        for kwargs in (
+            {"num_layers": 1.5},
+            {"rank": True},
+            {"scale": math.inf},
+            {"dropout": math.nan},
+        ):
+            with self.subTest(lora=kwargs), self.assertRaises((TypeError, ValueError)):
+                LoRAConfig(**kwargs)
+
     def test_completion_only_projection_matches_full_model(self):
         models = {
             "qwen-tied": _tiny_qwen(True),
